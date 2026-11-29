@@ -88,7 +88,7 @@ function test_order_mutex_busy_does_not_mutate_and_retries()
 }
 
 function is_multisite() { return !empty($GLOBALS['paymos_multisite']); }
-function get_sites($args) { return array(1, 2); }
+function get_sites($args) { $GLOBALS['paymos_test_get_sites_args'][] = $args; return array(1, 2); }
 function switch_to_blog($id)
 {
     global $wpdb;

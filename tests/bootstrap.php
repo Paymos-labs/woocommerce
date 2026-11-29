@@ -117,13 +117,35 @@ spl_autoload_register(static function ($class) {
 
 function __($text, $domain = null)
 {
+    $GLOBALS['paymos_test_gettext_calls'][] = array((string) $text, $domain);
     return $text;
+}
+
+function wc_get_price_decimal_separator()
+{
+    return isset($GLOBALS['paymos_test_decimal_separator']) ? (string) $GLOBALS['paymos_test_decimal_separator'] : '.';
+}
+
+function wc_get_price_thousand_separator()
+{
+    return isset($GLOBALS['paymos_test_thousand_separator']) ? (string) $GLOBALS['paymos_test_thousand_separator'] : ',';
 }
 
 function wc_format_decimal($number, $dp = false, $trim_zeros = false)
 {
-    $decimals = $dp === false ? 2 : (int) $dp;
-    return number_format((float) $number, $decimals, '.', '');
+    if (!is_float($number)) {
+        $decSep = wc_get_price_decimal_separator();
+        $number = str_replace(array($decSep, '.'), '.', (string) $number);
+        $number = preg_replace('/\.(?![^.]+$)|[^0-9.-]/', '', $number);
+    }
+    if (false !== $dp) {
+        $decimals = (int) $dp;
+        $number = number_format((float) $number, $decimals, '.', '');
+    }
+    if ($trim_zeros && strpos((string) $number, '.') !== false) {
+        $number = rtrim(rtrim((string) $number, '0'), '.');
+    }
+    return (string) $number;
 }
 
 function get_option($key, $default = false)
@@ -146,6 +168,75 @@ function esc_html($text)
 function esc_attr($text)
 {
     return htmlspecialchars((string) $text, ENT_QUOTES, 'UTF-8');
+}
+
+function esc_url_raw($url, $protocols = null)
+{
+    $url = trim((string) $url);
+    if ($url === '') {
+        return '';
+    }
+    $allowed = is_array($protocols) ? $protocols : array('http', 'https');
+    $scheme = parse_url($url, PHP_URL_SCHEME);
+    if ($scheme === null || $scheme === false || !in_array(strtolower((string) $scheme), $allowed, true)) {
+        return '';
+    }
+    return $url;
+}
+
+function esc_url($url, $protocols = null)
+{
+    $clean = esc_url_raw($url, $protocols);
+    if ($clean === '') {
+        return '';
+    }
+    return str_replace('&', '&#038;', $clean);
+}
+
+function did_action($hook)
+{
+    return $GLOBALS['paymos_test_did_actions'][(string) $hook] ?? 1;
+}
+
+function get_post_type($id = null)
+{
+    $key = (int) $id;
+    if (isset($GLOBALS['paymos_test_post_types']) && array_key_exists($key, $GLOBALS['paymos_test_post_types'])) {
+        return $GLOBALS['paymos_test_post_types'][$key];
+    }
+    return 'shop_order';
+}
+
+function sanitize_key($key)
+{
+    return preg_replace('/[^a-z0-9_\-]/', '', strtolower((string) $key));
+}
+
+function admin_url($path = '')
+{
+    return 'https://shop.example.com/wp-admin/' . ltrim((string) $path, '/');
+}
+
+function wp_localize_script($handle, $objectName, array $l10n)
+{
+    $GLOBALS['paymos_test_localized_scripts'][$handle] = array('name' => $objectName, 'data' => $l10n);
+    return true;
+}
+
+function wp_set_script_translations($handle, $domain = 'default', $path = '')
+{
+    $GLOBALS['paymos_test_script_translations'][$handle] = array('domain' => $domain, 'path' => $path);
+    return true;
+}
+
+function add_meta_box($id, $title, $callback, $screen = null, $context = 'advanced', $priority = 'default')
+{
+    $GLOBALS['paymos_test_meta_boxes'][] = array('id' => $id, 'title' => $title, 'screen' => $screen);
+}
+
+function is_wc_endpoint_url($endpoint = false)
+{
+    return !empty($GLOBALS['paymos_test_wc_endpoints'][(string) $endpoint]);
 }
 
 function apply_filters($hook, $value, ...$args)
@@ -419,7 +510,23 @@ function paymos_reset_test_state()
     $GLOBALS['paymos_test_terminate_json_errors'] = false;
     $GLOBALS['paymos_test_json_response'] = null;
     $GLOBALS['paymos_test_json_status'] = null;
+    $GLOBALS['paymos_test_decimal_separator'] = '.';
+    $GLOBALS['paymos_test_thousand_separator'] = ',';
+    $GLOBALS['paymos_test_price_decimals'] = 2;
+    $GLOBALS['paymos_test_post_types'] = array();
+    $GLOBALS['paymos_test_did_actions'] = array();
+    $GLOBALS['paymos_test_gettext_calls'] = array();
+    $GLOBALS['paymos_test_enqueued_scripts'] = array();
+    $GLOBALS['paymos_test_localized_scripts'] = array();
+    $GLOBALS['paymos_test_script_translations'] = array();
+    $GLOBALS['paymos_test_meta_boxes'] = array();
+    $GLOBALS['paymos_test_wc_endpoints'] = array();
+    $GLOBALS['paymos_test_empty_cart_calls'] = 0;
+    $GLOBALS['paymos_test_wc_cart_null'] = false;
+    $GLOBALS['paymos_test_get_sites_args'] = array();
+    $GLOBALS['paymos_cleared_hooks'] = array();
     $_POST = array();
+    $_GET = array();
     if (class_exists('PaymosWooCommerce\\Config')) {
         PaymosWooCommerce\Config::reset_cache();
     }

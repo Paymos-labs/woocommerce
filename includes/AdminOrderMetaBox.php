@@ -8,15 +8,25 @@ defined('ABSPATH') || exit;
 
 final class AdminOrderMetaBox
 {
-    public static function register()
+    public static function register($postType = '', $postOrOrderObject = null)
     {
         $screens = array('shop_order');
 
         if (function_exists('wc_get_page_screen_id')) {
             $screens[] = wc_get_page_screen_id('shop-order');
         }
+        $screens = array_unique($screens);
 
-        foreach (array_unique($screens) as $screen) {
+        if ($postType !== '' && !in_array($postType, $screens, true)) {
+            return;
+        }
+
+        $order = self::order($postOrOrderObject);
+        if ($order && !self::shouldDisplay($order)) {
+            return;
+        }
+
+        foreach ($screens as $screen) {
             add_meta_box(
                 'paymos-payment',
                 __('Paymos Payment', 'paymos-for-woocommerce'),
@@ -31,8 +41,7 @@ final class AdminOrderMetaBox
     public static function render($postOrOrderObject)
     {
         $order = self::order($postOrOrderObject);
-        if (!$order) {
-            echo '<p>' . esc_html__('Paymos order data is not available.', 'paymos-for-woocommerce') . '</p>';
+        if (!$order || !self::shouldDisplay($order)) {
             return;
         }
 
@@ -47,20 +56,35 @@ final class AdminOrderMetaBox
             __('Amount mismatch', 'paymos-for-woocommerce') => self::meta($order, '_paymos_amount_mismatch'),
         );
 
-        echo '<table class="widefat striped">';
-        foreach ($rows as $label => $value) {
-            if ($value === '') {
-                continue;
-            }
+        $visibleRows = array_filter($rows, static function ($value) {
+            return $value !== '';
+        });
 
-            echo '<tr><th style="width:45%;">' . esc_html($label) . '</th><td><code>' . esc_html($value) . '</code></td></tr>';
+        if (count($visibleRows) > 0) {
+            echo '<table class="widefat striped">';
+            foreach ($visibleRows as $label => $value) {
+                echo '<tr><th style="width:45%;">' . esc_html($label) . '</th><td><code>' . esc_html($value) . '</code></td></tr>';
+            }
+            echo '</table>';
+        } else {
+            echo '<p>' . esc_html__('Paymos order data is not available.', 'paymos-for-woocommerce') . '</p>';
         }
-        echo '</table>';
 
         $paymentUrl = self::meta($order, '_paymos_payment_url');
         if (CheckoutUrl::isTrusted($paymentUrl)) {
             echo '<p><a class="button button-secondary" target="_blank" rel="noopener noreferrer" href="' . esc_url($paymentUrl) . '">' . esc_html__('Open Paymos checkout', 'paymos-for-woocommerce') . '</a></p>';
         }
+    }
+
+    private static function shouldDisplay($order): bool
+    {
+        if (!is_object($order)) {
+            return false;
+        }
+        if (method_exists($order, 'get_payment_method') && (string) $order->get_payment_method() === 'paymos') {
+            return true;
+        }
+        return self::meta($order, '_paymos_invoice_id') !== '';
     }
 
     private static function order($postOrOrderObject)
@@ -74,7 +98,7 @@ final class AdminOrderMetaBox
         }
 
         // phpcs:disable WordPress.Security.NonceVerification.Recommended -- Read-only order lookup on WooCommerce's nonce-protected admin screen.
-        if (isset($_GET['id']) && function_exists('wc_get_order')) {
+        if (isset($_GET['id']) && is_scalar($_GET['id']) && function_exists('wc_get_order')) {
             $rawId = sanitize_text_field(wp_unslash((string) $_GET['id']));
             return wc_get_order(absint($rawId));
         }

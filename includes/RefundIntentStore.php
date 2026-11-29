@@ -174,26 +174,44 @@ final class RefundIntentStore implements RefundIntentStoreInterface, RefundCandi
         global $wpdb;
         $names = array('posts', 'postmeta', 'comments', 'commentmeta', 'options',
             'woocommerce_order_items', 'woocommerce_order_itemmeta', 'wc_product_meta_lookup', 'paymos_refund_intents');
+        $hposTables = array('wc_orders', 'wc_orders_meta', 'wc_order_addresses', 'wc_order_operational_data');
         $hpos = 'Automattic\\WooCommerce\\Utilities\\OrderUtil';
-        if (class_exists($hpos) && $hpos::custom_orders_table_usage_is_enabled()) {
-            $names = array_merge($names, array('wc_orders', 'wc_orders_meta', 'wc_order_addresses', 'wc_order_operational_data'));
+        $hposEnabled = class_exists($hpos) && $hpos::custom_orders_table_usage_is_enabled();
+        if ($hposEnabled) {
+            $names = array_merge($names, $hposTables);
         }
         foreach ($names as $name) {
             $table = $wpdb->prefix . $name;
             // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Authoritative refund state under transaction/CAS/ownership fences must not be served from stale object cache.
             $row = $wpdb->get_row($wpdb->prepare('SHOW TABLE STATUS WHERE Name = %s', $table), ARRAY_A);
-            if (!is_array($row) || !isset($row['Engine']) || strcasecmp($row['Engine'], 'InnoDB') !== 0) {
+            if (!is_array($row) || $wpdb->last_error !== '' || !isset($row['Engine']) || strcasecmp((string) $row['Engine'], 'InnoDB') !== 0) {
                 throw new \RuntimeException('refund_transactional_tables_required');
             }
         }
-        foreach (array('woocommerce_', 'wc_', 'actionscheduler_') as $prefix) {
+        $optional = array(
+            'wc_order_stats', 'wc_order_product_lookup', 'wc_order_tax_lookup', 'wc_order_coupon_lookup',
+            'wc_customer_lookup', 'wc_reserved_stock',
+            'actionscheduler_actions', 'actionscheduler_claims', 'actionscheduler_groups', 'actionscheduler_logs',
+        );
+        if (!$hposEnabled) {
+            $optional = array_merge($hposTables, $optional);
+        }
+        foreach ($optional as $name) {
+            $table = $wpdb->prefix . $name;
             // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Authoritative refund state under transaction/CAS/ownership fences must not be served from stale object cache.
-            $rows = $wpdb->get_results($wpdb->prepare('SHOW TABLE STATUS WHERE Name LIKE %s', $wpdb->esc_like($wpdb->prefix . $prefix) . '%'), ARRAY_A);
-            if (!is_array($rows) || $wpdb->last_error !== '') { throw new \RuntimeException('refund_transactional_tables_required'); }
-            foreach ($rows as $row) {
-                if (!isset($row['Engine']) || strcasecmp($row['Engine'], 'InnoDB') !== 0) {
-                    throw new \RuntimeException('refund_transactional_tables_required');
-                }
+            $row = $wpdb->get_row($wpdb->prepare('SHOW TABLE STATUS WHERE Name = %s', $table), ARRAY_A);
+            if ($wpdb->last_error !== '') {
+                throw new \RuntimeException('refund_transactional_tables_required');
+            }
+            if (!is_array($row)) {
+                continue;
+            }
+            if ((!isset($row['Engine']) || $row['Engine'] === null || $row['Engine'] === '')
+                && isset($row['Comment']) && stripos((string) $row['Comment'], 'VIEW') !== false) {
+                continue;
+            }
+            if (!isset($row['Engine']) || strcasecmp((string) $row['Engine'], 'InnoDB') !== 0) {
+                throw new \RuntimeException('refund_transactional_tables_required');
             }
         }
     }
@@ -270,13 +288,20 @@ final class RefundIntentStore implements RefundIntentStoreInterface, RefundCandi
             $data['created_at'] = $now;
             $data['checks'] = 0;
             $data['version'] = 1;
-            // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Authoritative refund state under transaction/CAS/ownership fences must not be served from stale object cache.
-            $inserted = $wpdb->insert(self::tableName(), array(
-                'operation_id' => $intent->operationId(), 'installation_id' => $data['installation_id'],
-                'request_token' => $data['request_token'], 'external_order_id' => $intent->externalOrderId(),
-                'native_payment_key' => $intent->paymentKey(), 'withdrawal_id' => null,
-                'payload' => $this->encode($data), 'version' => 1, 'created_at' => $now, 'next_check' => $now + 60,
-            ));
+            $suppress = method_exists($wpdb, 'suppress_errors') ? $wpdb->suppress_errors(true) : null;
+            try {
+                // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Authoritative refund state under transaction/CAS/ownership fences must not be served from stale object cache.
+                $inserted = $wpdb->insert(self::tableName(), array(
+                    'operation_id' => $intent->operationId(), 'installation_id' => $data['installation_id'],
+                    'request_token' => $data['request_token'], 'external_order_id' => $intent->externalOrderId(),
+                    'native_payment_key' => $intent->paymentKey(), 'withdrawal_id' => null,
+                    'payload' => $this->encode($data), 'version' => 1, 'created_at' => $now, 'next_check' => $now + 60,
+                ));
+            } finally {
+                if ($suppress !== null) {
+                    $wpdb->suppress_errors($suppress);
+                }
+            }
             if ($inserted !== 1) {
                 throw new \RuntimeException('refund_request_conflict');
             }
@@ -459,6 +484,7 @@ final class RefundIntentStore implements RefundIntentStoreInterface, RefundCandi
     private function find($column, $value): ?RefundIntent
     {
         global $wpdb;
+        self::install();
         // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Authoritative refund state under transaction/CAS/ownership fences must not be served from stale object cache.
         return $this->row($wpdb->get_row($wpdb->prepare('SELECT payload FROM %i WHERE %i = %s', self::tableName(), $column, $value), ARRAY_A));
     }

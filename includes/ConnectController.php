@@ -24,9 +24,18 @@ final class ConnectController
         add_action('admin_enqueue_scripts', array(__CLASS__, 'enqueue_assets'));
     }
 
-    public static function enqueue_assets()
+    public static function enqueue_assets($hookSuffix = '')
     {
-        if (!current_user_can('manage_woocommerce')) {
+        if (!class_exists('WooCommerce')
+            || $hookSuffix !== 'woocommerce_page_wc-settings'
+            || !current_user_can('manage_woocommerce')) {
+            return;
+        }
+        // phpcs:disable WordPress.Security.NonceVerification.Recommended -- Read-only WooCommerce settings tab/section check to scope admin script loading.
+        $tab = isset($_GET['tab']) && is_string($_GET['tab']) ? sanitize_key(wp_unslash($_GET['tab'])) : '';
+        $section = isset($_GET['section']) && is_string($_GET['section']) ? sanitize_key(wp_unslash($_GET['section'])) : '';
+        // phpcs:enable WordPress.Security.NonceVerification.Recommended
+        if ($tab !== 'checkout' || $section !== 'paymos') {
             return;
         }
         wp_enqueue_script(

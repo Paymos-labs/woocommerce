@@ -95,7 +95,7 @@ final class OrderMapper
         switch ($action) {
             case StatusMapper::ACTION_CONFIRMING:
                 if (!$order->is_paid()) {
-                    $this->transition($order, 'on-hold', __('Paymos payment is confirming.', 'paymos-for-woocommerce'));
+                    $this->transition($order, 'on-hold', '');
                     $order->add_order_note(__('Paymos payment is confirming.', 'paymos-for-woocommerce'));
                 }
                 break;
@@ -106,7 +106,7 @@ final class OrderMapper
             case StatusMapper::ACTION_AWAITING_PAYMENT:
                 if (!$order->is_paid()) {
                     $note = $this->awaitingPaymentNote($event, $fromReconcile);
-                    $this->transition($order, 'on-hold', $note);
+                    $this->transition($order, 'on-hold', '');
                     $order->add_order_note($note);
                 }
                 break;
@@ -141,12 +141,12 @@ final class OrderMapper
                 break;
 
             case StatusMapper::ACTION_FAIL_ORDER:
-                $this->transition($order, 'failed', __('Paymos invoice was underpaid.', 'paymos-for-woocommerce'));
+                $this->transition($order, 'failed', '');
                 $order->add_order_note(__('Paymos invoice was underpaid.', 'paymos-for-woocommerce'));
                 break;
 
             case StatusMapper::ACTION_CANCEL_ORDER:
-                $this->transition($order, 'cancelled', __('Paymos invoice was cancelled.', 'paymos-for-woocommerce'));
+                $this->transition($order, 'cancelled', '');
                 $order->add_order_note(__('Paymos invoice was cancelled.', 'paymos-for-woocommerce'));
                 break;
         }

@@ -33,13 +33,17 @@ final class WebhookController
 
     public static function handle(\WP_REST_Request $request)
     {
+        if (!function_exists('wc_get_order')) {
+            return new \WP_REST_Response(array('error' => 'service_unavailable'), 503);
+        }
+
         $secrets = Config::webhook_secrets();
         if (count($secrets) === 0) {
             Logger::error('Paymos webhook received but webhook secrets are not configured.');
             return new \WP_REST_Response(array('error' => 'not_configured'), 500);
         }
 
-        $rawBody = $request->get_body();
+        $rawBody = (string) $request->get_body();
         $signature = $request->get_header('x-webhook-signature');
 
         $eventStore = new EventStore();
@@ -89,7 +93,7 @@ final class WebhookController
             Logger::error('Paymos event storage failed: ' . $e->getMessage());
             return new \WP_REST_Response(array('error' => 'storage_failed'), 500);
         } catch (\Throwable $e) {
-            try { $eventStore->release(); } catch (\RuntimeException $releaseError) { /* Keep the original retryable failure. */ }
+            try { $eventStore->release(); } catch (\Throwable $releaseError) { /* Keep the original retryable failure. */ }
             Logger::error('Paymos webhook processing failed: ' . $e->getMessage());
             return new \WP_REST_Response(array('error' => 'processing_failed'), 400);
         }

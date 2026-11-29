@@ -17,9 +17,28 @@ class FakeWpdb
     public function esc_like($value) { return addcslashes($value, '_%\\'); }
     public $locks = array();
     public $connectionId = '1';
+    public $last_error = '';
+    public $suppressErrors = false;
+    public $suppressHistory = array();
+    public $insertSuppressObserved = array();
+    public $refundTableExists = false;
+    public $refundTableCount = 0;
+    public function suppress_errors($suppress = true)
+    {
+        $old = $this->suppressErrors;
+        $this->suppressErrors = (bool) $suppress;
+        $this->suppressHistory[] = $this->suppressErrors;
+        return $old;
+    }
     public function get_var($sql) {
         if (is_string($sql) && $sql === 'SELECT CONNECTION_ID()') { return $this->connectionId; }
         $q = $sql['query']; $a = $sql['args'];
+        if (strpos($q, 'SHOW TABLES LIKE') === 0) {
+            return $this->refundTableExists ? $this->prefix . 'paymos_refund_intents' : null;
+        }
+        if (strpos($q, 'SELECT COUNT(*)') === 0) {
+            return (string) $this->refundTableCount;
+        }
         if (strpos($q, 'SELECT CASE GET_LOCK') === 0) { if (isset($this->locks[$a[0]])) { return '0'; } $this->locks[$a[0]] = $this->connectionId; return $this->connectionId; }
         if (strpos($q, 'SELECT IF(CONNECTION_ID()') === 0) {
             $owned = $a[0] === $this->connectionId && isset($this->locks[$a[1]]) && $this->locks[$a[1]] === $a[2];
@@ -53,6 +72,7 @@ class FakeWpdb
 
     public function insert($table, array $data, array $format = array())
     {
+        $this->insertSuppressObserved[] = $this->suppressErrors;
         $hash = (string) $data['event_hash'];
         if (isset($this->rows[$hash])) {
             return false;

@@ -194,6 +194,7 @@ function refund_test_connected_native_entry_with_capability_submits_existing_ful
 
 require_once __DIR__ . '/RefundAdapterTest.php';
 require __DIR__ . '/GatewayRenewalTest.php';
+require __DIR__ . '/HardeningFixesTest.php';
 
 $GLOBALS['wpdb'] = new FakeWpdb();
 $count = 0;

@@ -66,8 +66,15 @@ final class EventStore implements CommitAwareEventStoreInterface
         $now = time();
         $owner = bin2hex(random_bytes(16));
         $data = array('event_hash' => $hash, 'event_id' => (string) $eventId, 'status' => 'processing', 'owner_token' => $owner, 'expires_at' => $now + 300, 'created_at' => $now, 'updated_at' => $now);
-        // phpcs:ignore WordPress.DB.DirectDatabaseQuery -- Unique key performs atomic acquisition.
-        $inserted = $wpdb->insert(self::tableName(), $data, array('%s', '%s', '%s', '%s', '%d', '%d', '%d'));
+        $suppress = method_exists($wpdb, 'suppress_errors') ? $wpdb->suppress_errors(true) : null;
+        try {
+            // phpcs:ignore WordPress.DB.DirectDatabaseQuery -- Unique key performs atomic acquisition.
+            $inserted = $wpdb->insert(self::tableName(), $data, array('%s', '%s', '%s', '%s', '%d', '%d', '%d'));
+        } finally {
+            if ($suppress !== null) {
+                $wpdb->suppress_errors($suppress);
+            }
+        }
         if ($inserted !== 1) {
             // phpcs:ignore WordPress.DB.DirectDatabaseQuery -- Uncached lease state is required for CAS.
             $row = $wpdb->get_row($wpdb->prepare('SELECT status, expires_at, owner_token FROM %i WHERE event_hash = %s', self::tableName(), $hash), ARRAY_A);

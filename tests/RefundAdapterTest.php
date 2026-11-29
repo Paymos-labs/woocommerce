@@ -28,6 +28,7 @@ final class RefundDatabaseFixture extends FakeWpdb
     public $failWrite = false;
     public $commands = array();
     public $failSchema = false;
+    public $tableStatusMap = array();
 
     public function query($sql)
     {
@@ -43,7 +44,13 @@ final class RefundDatabaseFixture extends FakeWpdb
     {
         $this->last_error = '';
         $q = $sql['query']; $a = $sql['args'];
-        if (strpos($q, 'SHOW TABLE STATUS') === 0) { return array('Engine' => $this->engine); }
+        if (strpos($q, 'SHOW TABLE STATUS') === 0) {
+            $tableName = isset($a[0]) ? (string) $a[0] : '';
+            if (array_key_exists($tableName, $this->tableStatusMap)) {
+                return $this->tableStatusMap[$tableName];
+            }
+            return array('Engine' => $this->engine);
+        }
         if (strpos($q, 'SELECT payload') !== 0) { return parent::get_row($sql, $output); }
         foreach ($this->intents as $row) {
             if (strpos($q, 'installation_id =') !== false) {
@@ -78,6 +85,7 @@ final class RefundDatabaseFixture extends FakeWpdb
     public function insert($table, array $data, array $format = array())
     {
         if ($table !== $this->prefix . 'paymos_refund_intents') { return parent::insert($table, $data, $format); }
+        $this->insertSuppressObserved[] = $this->suppressErrors;
         if ($this->failWrite) { return false; }
         foreach ($this->intents as $old) {
             if ($old['operation_id'] === $data['operation_id'] || $old['external_order_id'] === $data['external_order_id']
@@ -193,11 +201,17 @@ final class RefundDocumentFixture
     private $amount;
     private $currency;
     public $meta = array();
+    public $changes = array();
     public function __construct($id, $parent, $amount, $currency) { $this->id = $id; $this->parent = $parent; $this->amount = $amount; $this->currency = $currency; }
     public function get_id() { return $this->id; }
     public function get_parent_id() { return $this->parent; }
     public function get_amount() { return $this->amount; }
     public function get_currency() { return $this->currency; }
+    public function get_changes() { return $this->changes; }
+    public function set_amount($amount) { $this->changes['amount'] = $amount; $this->amount = $amount; }
+    public function set_currency($currency) { $this->changes['currency'] = $currency; $this->currency = $currency; }
+    public function set_total($total) { $this->changes['total'] = $total; }
+    public function set_parent_id($parent) { $this->changes['parent_id'] = $parent; $this->parent = $parent; }
     public function get_meta($key, $single = true) { return $this->meta[$key] ?? ''; }
     public function update_meta_data($key, $value) { $this->meta[$key] = $value; }
     public function get_data_store() { return new NativeOrderStoreFixture(); }
@@ -207,6 +221,7 @@ final class RefundDocumentFixture
         try {
             do_action('woocommerce_before_order_refund_object_save', $this, $this->get_data_store());
             $GLOBALS['refund_document_saves']++;
+            $this->changes = array();
             if (!$this->id) {
                 $this->id = 1000 + ++$GLOBALS['refund_native_writes'];
                 $GLOBALS['paymos_test_wc_orders'][] = $this;
@@ -220,9 +235,21 @@ final class RefundDocumentFixture
 
 final class RefundItemFixture
 {
-    public function get_quantity() { return 2; }
-    public function get_total() { return '100'; }
-    public function get_taxes() { return array('total' => array()); }
+    private $type;
+    private $quantity;
+    private $total;
+    private $taxes;
+    public function __construct($quantity = 2, $total = '100', array $taxes = array('total' => array()), $type = 'line_item')
+    {
+        $this->quantity = $quantity;
+        $this->total = (string) $total;
+        $this->taxes = $taxes;
+        $this->type = (string) $type;
+    }
+    public function get_type() { return $this->type; }
+    public function get_quantity() { return $this->quantity; }
+    public function get_total() { return $this->total; }
+    public function get_taxes() { return $this->taxes; }
 }
 
 final class RefundApiFixture implements TransportInterface
@@ -290,11 +317,11 @@ final class RefundApiFixture implements TransportInterface
 }
 
 function wc_transaction_query($command, $force = false) { $GLOBALS['wpdb']->transactionCommand($command, $force); }
-function wc_get_price_decimals() { return 2; }
+function wc_get_price_decimals() { return $GLOBALS['paymos_test_price_decimals'] ?? 2; }
 function wp_generate_uuid4() { return sprintf('00000000-0000-4000-8000-%012d', ++$GLOBALS['refund_uuid']); }
 function wp_create_nonce($action) { return 'fixture-nonce'; }
 function wp_register_script($handle, $source, $dependencies = array(), $version = false, $footer = false) {}
-function wp_enqueue_script($handle) {}
+function wp_enqueue_script($handle, $src = '', $deps = array(), $ver = false, $inFooter = false) { $GLOBALS['paymos_test_enqueued_scripts'][] = array('handle' => $handle, 'src' => $src); }
 function wp_add_inline_script($handle, $script, $position = 'after') { $GLOBALS['refund_panel_scripts'][$handle] = $script; }
 function wp_json_encode($value) { return json_encode($value); }
 function esc_js($text) { return addslashes($text); }
@@ -304,7 +331,12 @@ function WC()
 {
     return new class {
         public $cart;
-        public function __construct() { $this->cart = new class { public function empty_cart() {} }; }
+        public function __construct()
+        {
+            $this->cart = !empty($GLOBALS['paymos_test_wc_cart_null']) ? null : new class {
+                public function empty_cart() { $GLOBALS['paymos_test_empty_cart_calls'] = ($GLOBALS['paymos_test_empty_cart_calls'] ?? 0) + 1; }
+            };
+        }
         public function mailer() { return $GLOBALS['refund_mailer']; }
     };
 }
@@ -599,31 +631,65 @@ function refund_test_projection_context_cannot_authorize_another_paymos_order()
 
 function refund_test_ajax_permission_refusals_return_http_200_with_error_text()
 {
-    foreach (array('nativeAjax', 'managedAjax') as $handler) {
-        foreach (array('edit_shop_orders', 'edit_shop_order') as $capability) {
-            refund_setup($api);
-            $_POST = array('order_id' => 100);
-            $GLOBALS['paymos_test_capabilities'][$capability] = false;
-            RefundAdapter::$handler();
-            assertSameValue(200, $GLOBALS['paymos_test_json_status'], $handler . ' permission refusal reaches the success callback.');
-            assertSameValue(array('success' => false, 'data' => array('error' => 'You do not have permission to refund this order.')),
-                $GLOBALS['paymos_test_json_response'], $handler . ' preserves the permission error envelope and text.');
-            assertSameValue(0, count($api->requests), 'Permission refusal never reaches the provider.');
-            assertSameValue(0, count($GLOBALS['wpdb']->intents), 'Permission refusal never creates an intent.');
-        }
+    // managedAjax returns JSON 200 error for both capabilities.
+    foreach (array('edit_shop_orders', 'edit_shop_order') as $capability) {
+        refund_setup($api);
+        $_POST = array('order_id' => 100);
+        $GLOBALS['paymos_test_capabilities'][$capability] = false;
+        RefundAdapter::managedAjax();
+        assertSameValue(200, $GLOBALS['paymos_test_json_status'], 'managedAjax permission refusal reaches the success callback.');
+        assertSameValue(array('success' => false, 'data' => array('error' => 'You do not have permission to refund this order.')),
+            $GLOBALS['paymos_test_json_response'], 'managedAjax preserves the permission error envelope and text.');
+        assertSameValue(0, count($api->requests), 'Permission refusal never reaches the provider.');
+        assertSameValue(0, count($GLOBALS['wpdb']->intents), 'Permission refusal never creates an intent.');
     }
+
+    // nativeAjax checks edit_shop_orders BEFORE wc_get_order() to avoid payment-method enumeration oracle:
+    // returning early lets WC_AJAX::refund_line_items() reject Paymos and non-Paymos orders identically.
+    refund_setup($api);
+    $_POST = array('order_id' => 100);
+    $GLOBALS['paymos_test_wc_get_order_calls'] = array();
+    $GLOBALS['paymos_test_capabilities']['edit_shop_orders'] = false;
+    RefundAdapter::nativeAjax();
+    assertSameValue(null, $GLOBALS['paymos_test_json_response'], 'nativeAjax without edit_shop_orders delegates identically to WooCommerce.');
+    assertSameValue(array(), $GLOBALS['paymos_test_wc_get_order_calls'], 'nativeAjax must not inspect order before capability check.');
+    assertSameValue(0, count($api->requests), 'Permission refusal never reaches the provider.');
+    assertSameValue(0, count($GLOBALS['wpdb']->intents), 'Permission refusal never creates an intent.');
+
+    // Once edit_shop_orders passes on a CPT Paymos order, per-order edit_shop_order refusal returns HTTP 200 error.
+    refund_setup($api);
+    $_POST = array('order_id' => 100);
+    $GLOBALS['paymos_test_capabilities']['edit_shop_order'] = false;
+    RefundAdapter::nativeAjax();
+    assertSameValue(200, $GLOBALS['paymos_test_json_status'], 'nativeAjax per-order permission refusal reaches the success callback.');
+    assertSameValue(array('success' => false, 'data' => array('error' => 'You do not have permission to refund this order.')),
+        $GLOBALS['paymos_test_json_response'], 'nativeAjax preserves the per-order permission error envelope and text.');
+    assertSameValue(0, count($api->requests), 'Permission refusal never reaches the provider.');
+    assertSameValue(0, count($GLOBALS['wpdb']->intents), 'Permission refusal never creates an intent.');
 }
 
 function refund_test_ajax_nonce_refusals_return_http_200_with_error_text()
 {
-    foreach (array('nativeAjax', 'managedAjax') as $handler) {
+    refund_setup($api);
+    $_POST = array('order_id' => 100);
+    $GLOBALS['paymos_test_ajax_nonce_valid'] = false;
+    RefundAdapter::managedAjax();
+    assertSameValue(200, $GLOBALS['paymos_test_json_status'], 'managedAjax nonce refusal reaches the success callback.');
+    assertSameValue(array('success' => false, 'data' => array('error' => 'You do not have permission to refund this order.')),
+        $GLOBALS['paymos_test_json_response'], 'managedAjax rejects an invalid nonce with an error envelope.');
+    assertSameValue(0, count($api->requests), 'Nonce refusal never reaches the provider.');
+    assertSameValue(0, count($GLOBALS['wpdb']->intents), 'Nonce refusal never creates an intent.');
+
+    // nativeAjax checks nonce BEFORE wc_get_order() to eliminate payment-method enumeration oracle.
+    foreach (array('paymos', 'cod') as $method) {
         refund_setup($api);
+        wc_get_order(100)->method = $method;
         $_POST = array('order_id' => 100);
+        $GLOBALS['paymos_test_wc_get_order_calls'] = array();
         $GLOBALS['paymos_test_ajax_nonce_valid'] = false;
-        RefundAdapter::$handler();
-        assertSameValue(200, $GLOBALS['paymos_test_json_status'], $handler . ' nonce refusal reaches the success callback.');
-        assertSameValue(array('success' => false, 'data' => array('error' => 'You do not have permission to refund this order.')),
-            $GLOBALS['paymos_test_json_response'], $handler . ' rejects an invalid nonce with an error envelope.');
+        RefundAdapter::nativeAjax();
+        assertSameValue(null, $GLOBALS['paymos_test_json_response'], 'nativeAjax nonce refusal is identical for ' . $method . ' orders.');
+        assertSameValue(array(), $GLOBALS['paymos_test_wc_get_order_calls'], 'nativeAjax must not call wc_get_order on invalid nonce.');
         assertSameValue(0, count($api->requests), 'Nonce refusal never reaches the provider.');
         assertSameValue(0, count($GLOBALS['wpdb']->intents), 'Nonce refusal never creates an intent.');
     }
@@ -1294,6 +1360,298 @@ function refund_test_transient_preflight_preserves_retryable_intent_and_key()
     $intent = $adapter->request('100', 'full', 'preflight-denied-token01', refund_full_input());
     assertSameValue('review', $intent->cashState(), 'Definitive authorization refusal remains blocked.');
     assertSameValue(0, count($api->posts()), 'Denied preflight cannot send cash.');
+}
+
+function refund_test_real_wc_amount_only_payload_with_zero_line_items_and_localized_decimals()
+{
+    $locales = array(
+        'de_DE' => array('dec' => ',', 'thou' => '.', 'total' => '1234.56', 'amount' => '1.234,56', 'refunded' => '0,00'),
+        'es_ES' => array('dec' => ',', 'thou' => '.', 'total' => '100.00', 'amount' => '100,00', 'refunded' => '0,00'),
+        'ru_RU' => array('dec' => ',', 'thou' => "\xc2\xa0", 'total' => '1234.50', 'amount' => "1\xc2\xa0234,50", 'refunded' => '0,00'),
+        'tr_TR' => array('dec' => ',', 'thou' => '.', 'total' => '99.95', 'amount' => '99,95', 'refunded' => '0,00'),
+        'en_US' => array('dec' => '.', 'thou' => ',', 'total' => '1234.56', 'amount' => '1,234.56', 'refunded' => '0.00'),
+    );
+    foreach ($locales as $locale => $spec) {
+        $adapter = refund_setup($api, $store);
+        $GLOBALS['paymos_test_decimal_separator'] = $spec['dec'];
+        $GLOBALS['paymos_test_thousand_separator'] = $spec['thou'];
+        $order = wc_get_order(100);
+        $order->set_total($spec['total']);
+        $order->meta['_paymos_invoice_amount'] = $spec['total'];
+        $order->items = array(
+            10 => new RefundItemFixture(2, $spec['total'], array('total' => array(1 => '')), 'line_item'),
+            11 => new RefundItemFixture(1, '0', array('total' => array()), 'shipping'),
+        );
+        // Real WooCommerce meta-boxes-order.js payload when admin only enters #refund_amount:
+        $input = array(
+            'api_refund' => 'true',
+            'refund_amount' => $spec['amount'],
+            'refunded_amount' => $spec['refunded'],
+            'refund_reason' => '',
+            'restock_refunded_items' => 'false',
+            'line_item_qtys' => '{"10":""}',
+            'line_item_totals' => '{"10":0,"11":0}',
+            'line_item_tax_totals' => '{"10":{"1":0},"11":{"1":0}}',
+        );
+        $intent = $adapter->request('100', 'full', 'token_locale_amt_' . $locale . '_01', $input);
+        assertSameValue('created', $intent->cashState(), $locale . ': amount-only payload with zero line_item_totals must succeed.');
+        assertSameValue(array(), $intent->fullDraft()['line_items'], $locale . ': zero line_item_totals must be treated as amount-only.');
+        // Idempotent retry with exact same localized input must succeed without second POST.
+        $retry = $adapter->request('100', 'full', 'token_locale_amt_' . $locale . '_01', $input);
+        assertSameValue($intent->operationId(), $retry->operationId(), $locale . ': retry must reuse same intent.');
+        assertSameValue(1, count($api->posts()), $locale . ': retry must not send a second POST.');
+    }
+}
+
+function refund_test_real_wc_line_items_with_shipping_fee_and_tax_exempt_rows()
+{
+    $adapter = refund_setup($api, $store);
+    $GLOBALS['paymos_test_decimal_separator'] = ',';
+    $GLOBALS['paymos_test_thousand_separator'] = '.';
+    $order = wc_get_order(100);
+    $order->set_total('113.00');
+    $order->meta['_paymos_invoice_amount'] = '113.00';
+    $order->items = array(
+        10 => new RefundItemFixture(2, '80.00', array('total' => array(1 => '16.00')), 'line_item'),
+        11 => new RefundItemFixture(1, '10.00', array('total' => array(1 => '2.00')), 'shipping'),
+        12 => new RefundItemFixture(1, '5.00', array('total' => array(1 => '')), 'fee'),
+        13 => new RefundItemFixture(1, '0.00', array('total' => array()), 'shipping'),
+    );
+    // Real WC DOM: shipping (11, 13) and fee (12) have NO input.refund_order_item_qty!
+    // Tax-exempt rows (12, 13) submit 0 for tax column 1.
+    $input = array(
+        'api_refund' => 'true',
+        'refund_amount' => '113,00',
+        'refunded_amount' => '0,00',
+        'refund_reason' => 'Full return',
+        'restock_refunded_items' => 'true',
+        'line_item_qtys' => '{"10":"2"}',
+        'line_item_totals' => '{"10":"80,00","11":"10,00","12":5,"13":0}',
+        'line_item_tax_totals' => '{"10":{"1":"16,00"},"11":{"1":2},"12":{"1":0},"13":{"1":0}}',
+    );
+    $api->status = 'completed';
+    $intent = $adapter->request('100', 'full', 'token_shipping_fee_tax_01', $input);
+    assertSameValue('applied', $intent->projectionState(), 'Full refund with product+shipping+fee+tax-exempt rows must succeed.');
+    assertSameValue(1, $GLOBALS['refund_native_writes'], 'Completed full refund projects once.');
+    assertSameValue(10, $GLOBALS['refund_stock'], 'Restock runs for line items.');
+    assertSameValue('2', $intent->fullDraft()['line_items'][10]['qty'], 'Product row keeps qty in draft.');
+    assertSameValue(false, array_key_exists('qty', $intent->fullDraft()['line_items'][11]), 'Shipping row does not require qty.');
+    assertSameValue(false, array_key_exists('qty', $intent->fullDraft()['line_items'][12]), 'Fee row does not require qty.');
+    assertSameValue(array(1 => '16.00'), $intent->fullDraft()['line_items'][10]['refund_tax'], 'Non-zero product tax preserved.');
+    assertSameValue(array(), $intent->fullDraft()['line_items'][12]['refund_tax'], 'Empty/zero fee tax omitted cleanly.');
+
+    // Idempotent retry on same token must pass assertInput with real WC payload.
+    $retry = $adapter->request('100', 'full', 'token_shipping_fee_tax_01', $input);
+    assertSameValue($intent->operationId(), $retry->operationId(), 'Retry with shipping/fee/tax payload matches saved draft.');
+}
+
+function refund_test_real_wc_rejects_partial_garbage_and_foreign_tax_or_items()
+{
+    $makeOrder = static function () {
+        $adapter = refund_setup($api, $store);
+        $GLOBALS['paymos_test_decimal_separator'] = ',';
+        $GLOBALS['paymos_test_thousand_separator'] = '.';
+        $order = wc_get_order(100);
+        $order->set_total('113.00');
+        $order->meta['_paymos_invoice_amount'] = '113.00';
+        $order->items = array(
+            10 => new RefundItemFixture(2, '80.00', array('total' => array(1 => '16.00')), 'line_item'),
+            11 => new RefundItemFixture(1, '10.00', array('total' => array(1 => '2.00')), 'shipping'),
+            12 => new RefundItemFixture(1, '5.00', array('total' => array(1 => '')), 'fee'),
+        );
+        return array($adapter, $api);
+    };
+
+    $valid = array(
+        'api_refund' => 'true',
+        'refund_amount' => '113,00',
+        'refunded_amount' => '0,00',
+        'refund_reason' => '',
+        'restock_refunded_items' => 'false',
+        'line_item_qtys' => '{"10":2}',
+        'line_item_totals' => '{"10":"80,00","11":"10,00","12":"5,00"}',
+        'line_item_tax_totals' => '{"10":{"1":"16,00"},"11":{"1":"2,00"},"12":{"1":0}}',
+    );
+
+    $cases = array(
+        'partial_product_qty' => array(array('line_item_qtys' => '{"10":1}'), 'refund_partial_draft_rejected'),
+        'missing_product_qty' => array(array('line_item_qtys' => '{}'), 'refund_partial_draft_rejected'),
+        'partial_shipping_total' => array(array('line_item_totals' => '{"10":"80,00","11":"5,00","12":"5,00"}'), 'refund_partial_draft_rejected'),
+        'missing_fee_total' => array(array('line_item_totals' => '{"10":"80,00","11":"10,00"}'), 'refund_partial_draft_rejected'),
+        'incomplete_nonzero_tax' => array(array('line_item_tax_totals' => '{"10":{"1":"10,00"},"11":{"1":"2,00"}}'), 'refund_partial_tax_rejected'),
+        'omitted_nonzero_tax' => array(array('line_item_tax_totals' => '{"10":{},"11":{"1":"2,00"}}'), 'refund_partial_tax_rejected'),
+        'foreign_nonzero_tax' => array(array('line_item_tax_totals' => '{"10":{"1":"16,00","99":"1,00"},"11":{"1":"2,00"}}'), 'refund_foreign_tax_rejected'),
+        'foreign_item_total' => array(array('line_item_totals' => '{"10":"80,00","11":"10,00","12":"5,00","99":0}'), 'refund_foreign_items_rejected'),
+        'garbage_refund_amount' => array(array('refund_amount' => '113,00abc'), 'refund_full_native_input_required'),
+        'currency_symbol_amount' => array(array('refund_amount' => '€113,00'), 'refund_full_native_input_required'),
+        'scientific_amount' => array(array('refund_amount' => '1.13e2'), 'refund_full_native_input_required'),
+        'garbage_line_total' => array(array('line_item_totals' => '{"10":"80,00abc","11":"10,00","12":"5,00"}'), 'refund_native_items_invalid'),
+        'garbage_refunded_amount' => array(array('refunded_amount' => '0abc'), 'refund_full_native_input_required'),
+    );
+
+    foreach ($cases as $name => $spec) {
+        list($adapter, $api) = $makeOrder();
+        $input = array_replace($valid, $spec[0]);
+        refund_assert_rejected(static function () use ($adapter, $input, $name) {
+            $adapter->request('100', 'full', 'token_reject_' . $name . '_01', $input);
+        }, $spec[1]);
+        assertSameValue(0, count($api->posts()), 'Rejected case ' . $name . ' must not send POST.');
+    }
+
+    // en_US store must reject ambiguous comma decimal "100,00".
+    $adapter = refund_setup($api);
+    $GLOBALS['paymos_test_decimal_separator'] = '.';
+    $GLOBALS['paymos_test_thousand_separator'] = ',';
+    refund_assert_rejected(static function () use ($adapter) {
+        $adapter->request('100', 'full', 'token_en_comma_reject_01', array_replace(refund_full_input(), array('refund_amount' => '100,00')));
+    }, 'refund_full_native_input_required');
+    assertSameValue(0, count($api->posts()), 'en_US store must reject comma-formatted 100,00.');
+}
+
+function refund_test_hpos_capability_allows_edit_shop_orders_without_post_row_pre_10_7()
+{
+    foreach (array(false, 'shop_order_placehold') as $postType) {
+        refund_setup($api);
+        $GLOBALS['paymos_test_post_types'][100] = $postType;
+        $GLOBALS['paymos_test_capabilities']['edit_shop_orders'] = true;
+        $GLOBALS['paymos_test_capabilities']['edit_shop_order'] = false;
+
+        // Panel renders for HPOS order even when edit_shop_order resolves false on pre-10.7 WC.
+        $GLOBALS['refund_panel_scripts'] = array();
+        ob_start();
+        try { RefundAdapter::panel(wc_get_order(100)); } finally { $html = ob_get_clean(); }
+        assertTrueValue(strpos($html, 'paymos-refund-summary') !== false, 'HPOS pre-10.7 panel must render with edit_shop_orders.');
+
+        // managedAjax passes capability check (reaches summary/token logic, not permission error).
+        $_POST = array('order_id' => 100, 'paymos_refund_token' => 'bad');
+        RefundAdapter::managedAjax();
+        assertTrueValue($GLOBALS['paymos_test_json_response']['data']['error'] !== 'You do not have permission to refund this order.',
+            'HPOS pre-10.7 managedAjax must not fail edit_shop_order when post row is absent.');
+    }
+}
+
+function refund_test_guard_refund_save_allows_non_financial_resave_of_finalized_refund_only()
+{
+    $adapter = refund_setup($api);
+    $api->status = 'completed';
+    $intent = $adapter->request('100', 'full', 'token_resave_guard_01', refund_full_input());
+    $refund = wc_get_order(100)->get_refunds()[0];
+
+    // Non-financial metadata update / HPOS sync re-save on finalized Paymos refund must NOT wp_die(403).
+    $beforeSaves = $GLOBALS['refund_document_saves'];
+    $refund->update_meta_data('_hpos_sync_marker', 'synced');
+    $refund->save();
+    assertSameValue($beforeSaves + 1, $GLOBALS['refund_document_saves'], 'Non-financial re-save of finalized Paymos refund must succeed.');
+    assertSameValue(null, $GLOBALS['paymos_test_die_status'], 'Non-financial re-save must not trigger wp_die.');
+
+    // Financial mutation (amount, currency, total, parent_id) outside finalizing MUST still die 403.
+    foreach (array('amount' => '50', 'currency' => 'EUR', 'total' => '-50', 'parent_id' => 100) as $field => $val) {
+        $GLOBALS['paymos_test_die_status'] = null;
+        $refund->changes = array($field => $val);
+        $blocked = false;
+        try {
+            $refund->save();
+        } catch (Error $error) {
+            $blocked = true;
+        }
+        $refund->changes = array();
+        assertSameValue(true, $blocked, 'Mutating financial field ' . $field . ' outside finalizing must be blocked.');
+        assertSameValue(403, $GLOBALS['paymos_test_die_status'], 'Financial mutation must fail with 403.');
+    }
+
+    // Existing refund WITHOUT _paymos_refund_operation_id must still be blocked.
+    $GLOBALS['paymos_test_die_status'] = null;
+    $unmarked = new RefundDocumentFixture(999, 100, '10', 'USD');
+    $blocked = false;
+    try {
+        $unmarked->save();
+    } catch (Error $error) {
+        $blocked = true;
+    }
+    assertSameValue(true, $blocked, 'Unmarked existing refund must still be blocked.');
+    assertSameValue(403, $GLOBALS['paymos_test_die_status'], 'Unmarked existing refund must fail with 403.');
+}
+
+function refund_test_transactional_tables_skips_views_and_third_party_tables_but_rejects_myisam_core()
+{
+    $adapter = refund_setup($api, $store);
+    // Optional tables missing or SQL VIEW must NOT block refunds.
+    $GLOBALS['wpdb']->tableStatusMap = array(
+        'wp_wc_order_stats' => null,
+        'wp_wc_reserved_stock' => array('Engine' => null, 'Comment' => 'VIEW'),
+    );
+    $store->assertTransactionalTables();
+
+    // Non-InnoDB core optional table (e.g., MyISAM wp_wc_order_stats) MUST reject.
+    $GLOBALS['wpdb']->tableStatusMap = array(
+        'wp_wc_order_stats' => array('Engine' => 'MyISAM', 'Comment' => ''),
+    );
+    refund_assert_rejected(static function () use ($store) {
+        $store->assertTransactionalTables();
+    }, 'refund_transactional_tables_required');
+
+    // Non-InnoDB ActionScheduler table MUST reject.
+    $GLOBALS['wpdb']->tableStatusMap = array(
+        'wp_actionscheduler_actions' => array('Engine' => 'MyISAM', 'Comment' => ''),
+    );
+    refund_assert_rejected(static function () use ($store) {
+        $store->assertTransactionalTables();
+    }, 'refund_transactional_tables_required');
+}
+
+function refund_test_find_installs_schema_automatically_on_upgrade()
+{
+    refund_setup($api, $store);
+    unset($GLOBALS['paymos_test_options'][RefundIntentStore::SCHEMA_OPTION]);
+    $GLOBALS['wpdb']->queries = array();
+    assertSameValue(null, $store->findByExternalId('pmrf:missing'), 'find() returns null cleanly after auto-installing schema.');
+    assertSameValue('1', get_option(RefundIntentStore::SCHEMA_OPTION, ''), 'find() must install schema option when missing.');
+    $created = array_filter($GLOBALS['wpdb']->queries, static function ($q) {
+        return is_array($q) && strpos($q['query'], 'CREATE TABLE IF NOT EXISTS') === 0;
+    });
+    assertSameValue(1, count($created), 'find() must create refund intents table when upgrading before wp-admin.');
+}
+
+function refund_test_panel_renders_distinct_labels_fail_handlers_and_clean_asset_summary()
+{
+    $adapter = refund_setup($api);
+    $adapter->request('100', 'full', 'token_panel_labels_01', refund_full_input());
+    $GLOBALS['refund_panel_scripts'] = array();
+    ob_start();
+    try { RefundAdapter::panel(wc_get_order(100)); } finally { $html = ob_get_clean(); }
+
+    assertTrueValue(strpos($html, '<dt>Operation ID</dt>') !== false, 'Panel must render distinct Operation ID label.');
+    assertTrueValue(strpos($html, '<dt>Mode</dt>') !== false, 'Panel must render distinct Mode label.');
+    assertTrueValue(strpos($html, '<dt>Cash status</dt>') !== false, 'Panel must render distinct Cash status label.');
+    assertTrueValue(strpos($html, '<dt>Order status</dt>') !== false, 'Panel must render distinct Order status label.');
+    assertTrueValue(strpos($html, '<dt>Order amount</dt>') !== false, 'Panel must render distinct Order amount label.');
+    assertTrueValue(strpos($html, '<dt>Refund</dt>') === false, 'Panel must not repeat generic Refund label for known keys.');
+
+    $script = $GLOBALS['refund_panel_scripts']['paymos-woocommerce-refunds'];
+    assertSameValue(2, substr_count($script, '.fail('), 'Both $.post calls in refund panel must attach .fail() handlers.');
+    assertTrueValue(strpos($script, 'full_refund_amount==null') !== false, 'Summary must treat undefined and null amounts equally via ==null.');
+    assertTrueValue(strpos($script, 'overpayment_refund_amount==null') !== false, 'Overpayment summary must treat undefined and null via ==null.');
+    assertTrueValue(strpos($script, '(a.currency&&a.network)') !== false, 'Asset suffix must only render slash when both currency and network exist.');
+}
+
+function refund_test_create_intent_suppresses_and_restores_wpdb_errors()
+{
+    $adapter = refund_setup($api, $store);
+    $GLOBALS['wpdb']->suppressErrors = false;
+    $GLOBALS['wpdb']->insertSuppressObserved = array();
+    $adapter->request('100', 'overpayment', 'token_suppress_ok_01', array());
+    assertSameValue(array(true), $GLOBALS['wpdb']->insertSuppressObserved, 'RefundIntentStore::createIntent must suppress wpdb errors during insert.');
+    assertSameValue(false, $GLOBALS['wpdb']->suppressErrors, 'wpdb error suppression must be restored after insert.');
+
+    $adapter = refund_setup($api, $store);
+    $GLOBALS['wpdb']->suppressErrors = false;
+    $GLOBALS['wpdb']->failWrite = true;
+    $GLOBALS['wpdb']->insertSuppressObserved = array();
+    refund_assert_rejected(static function () use ($adapter) {
+        $adapter->request('100', 'overpayment', 'token_suppress_fail_01', array());
+    }, 'refund_request_conflict');
+    assertSameValue(array(true), $GLOBALS['wpdb']->insertSuppressObserved, 'Failed duplicate insert must still run under suppressed errors.');
+    assertSameValue(false, $GLOBALS['wpdb']->suppressErrors, 'wpdb error suppression must be restored in finally after failure.');
 }
 
 $refundCount = 0;

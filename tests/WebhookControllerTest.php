@@ -72,6 +72,7 @@ final class FakeRestRequest extends WP_REST_Request
 
 function wc_get_order($orderId)
 {
+    $GLOBALS['paymos_test_wc_get_order_calls'][] = $orderId;
     if (!isset($GLOBALS['paymos_test_wc_orders']) || count($GLOBALS['paymos_test_wc_orders']) === 0) {
         return false;
     }

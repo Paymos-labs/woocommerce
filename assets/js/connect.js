@@ -32,9 +32,25 @@
     node.style.color = failed ? '#b91c1c' : '#374151';
   }
 
+  function isSafeHttpsUrl(url) {
+    if (typeof url !== 'string' || !url) return false;
+    if (typeof URL === 'function') {
+      try {
+        return new URL(url).protocol === 'https:';
+      } catch (error) {
+        return false;
+      }
+    }
+    return /^https:\/\/[^\s/@?#]+(?:\/[^\s#]*)?(?:\?[^\s#]*)?$/i.test(url);
+  }
+
   // Renders the recovery path as real markup so the merchant can still reach the
   // approval page after the browser blocked the tab.
   function manualApproval(url, userCode) {
+    if (!isSafeHttpsUrl(url)) {
+      terminalError(config.messages.failed);
+      return;
+    }
     var node = statusNode();
     if (!node) return;
     awaitingManualApproval = true;
@@ -103,11 +119,13 @@
 
     post(config.startAction).then(function (response) {
       if (!response.success) throw new Error((response.data && response.data.message) || config.messages.failed);
+      var verificationUrl = response.data && response.data.verification_url;
+      if (!isSafeHttpsUrl(verificationUrl)) throw new Error(config.messages.failed);
       if (tab && !tab.closed) {
-        tab.location = response.data.verification_url;
+        tab.location = verificationUrl;
         status(config.messages.waiting + ' ' + config.messages.code + ' ' + response.data.user_code, false, true);
       } else {
-        manualApproval(response.data.verification_url, response.data.user_code);
+        manualApproval(verificationUrl, response.data.user_code);
       }
       poll(Math.max(1, Number(response.data.interval || 5)) * 1000, response.data.flow_id);
     }).catch(function (error) {

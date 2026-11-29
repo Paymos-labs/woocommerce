@@ -58,7 +58,7 @@ final class StorefrontHooks
         // new invoice) with a direct link back to the existing hosted invoice.
         unset($actions['pay']);
         $actions['paymos_pay'] = array(
-            'url' => esc_url($url),
+            'url' => esc_url_raw($url),
             'name' => __('Pay invoice', 'paymos-for-woocommerce'),
             'aria-label' => __('Pay the Paymos invoice for this order', 'paymos-for-woocommerce'),
         );
@@ -95,12 +95,13 @@ final class StorefrontHooks
         }
 
         $explorer = (string) $order->get_meta('_paymos_explorer_url');
+        $explorerUrl = esc_url($explorer, array('https'));
 
         echo '<section class="woocommerce-order-paymos-transaction">';
         echo '<h2>' . esc_html__('Payment confirmation', 'paymos-for-woocommerce') . '</h2>';
         echo '<p>' . esc_html__('Your payment was settled on-chain.', 'paymos-for-woocommerce') . ' ';
-        if ($explorer !== '') {
-            echo '<a href="' . esc_url($explorer) . '" target="_blank" rel="noopener noreferrer">'
+        if ($explorerUrl !== '') {
+            echo '<a href="' . esc_url($explorer, array('https')) . '" target="_blank" rel="noopener noreferrer">'
                 . esc_html__('View transaction', 'paymos-for-woocommerce') . '</a>.';
         } else {
             echo esc_html__('Transaction:', 'paymos-for-woocommerce') . ' <code>' . esc_html($hash) . '</code>';
@@ -129,18 +130,21 @@ final class StorefrontHooks
         $explorer = (string) $order->get_meta('_paymos_explorer_url');
 
         if ($plain_text) {
+            $explorerRaw = esc_url_raw($explorer, array('https'));
             echo "\n" . esc_html__('Payment transaction:', 'paymos-for-woocommerce') . ' ' . esc_html($hash) . "\n";
-            if ($explorer !== '') {
-                echo esc_html__('View on explorer:', 'paymos-for-woocommerce') . ' ' . esc_url($explorer) . "\n";
+            if ($explorerRaw !== '') {
+                // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Plain-text email; URL restricted to https via esc_url_raw().
+                echo esc_html__('View on explorer:', 'paymos-for-woocommerce') . ' ' . $explorerRaw . "\n";
             }
             return;
         }
 
+        $explorerUrl = esc_url($explorer, array('https'));
         echo '<h2>' . esc_html__('Payment confirmation', 'paymos-for-woocommerce') . '</h2>';
         echo '<p>';
-        if ($explorer !== '') {
+        if ($explorerUrl !== '') {
             echo esc_html__('Settled on-chain.', 'paymos-for-woocommerce') . ' '
-                . '<a href="' . esc_url($explorer) . '" target="_blank" rel="noopener noreferrer">'
+                . '<a href="' . esc_url($explorer, array('https')) . '" target="_blank" rel="noopener noreferrer">'
                 . esc_html__('View transaction', 'paymos-for-woocommerce') . '</a>.';
         } else {
             echo esc_html__('Transaction:', 'paymos-for-woocommerce') . ' <code>' . esc_html($hash) . '</code>';

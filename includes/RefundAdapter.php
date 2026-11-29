@@ -52,6 +52,7 @@ final class RefundAdapter implements NativeRefundProjectorInterface
 
     public static function schedule()
     {
+        if (!function_exists('wc_get_order')) { return; }
         if (!wp_next_scheduled(self::HOOK)) {
             wp_schedule_event(time() + 60, 'paymos_refund_minute', self::HOOK);
         }
@@ -59,7 +60,15 @@ final class RefundAdapter implements NativeRefundProjectorInterface
 
     public static function cronSchedules($schedules)
     {
-        $schedules['paymos_refund_minute'] = array('interval' => 60, 'display' => __('Every minute', 'paymos-for-woocommerce'));
+        if (!is_array($schedules)) {
+            $schedules = array();
+        }
+        $schedules['paymos_refund_minute'] = array(
+            'interval' => 60,
+            'display' => (function_exists('did_action') && did_action('init'))
+                ? __('Every minute', 'paymos-for-woocommerce')
+                : 'Every minute',
+        );
         return $schedules;
     }
 
@@ -68,15 +77,31 @@ final class RefundAdapter implements NativeRefundProjectorInterface
         wp_clear_scheduled_hook(self::HOOK);
     }
 
+    private static function canRefundOrder(int $id): bool
+    {
+        if (!current_user_can('edit_shop_orders')) {
+            return false;
+        }
+        $checkPerOrder = (defined('WC_VERSION') && version_compare((string) WC_VERSION, '10.7.0', '>='))
+            || (function_exists('get_post_type') && get_post_type($id) === 'shop_order');
+        if ($checkPerOrder && !current_user_can('edit_shop_order', $id)) {
+            return false;
+        }
+        return true;
+    }
+
     public static function nativeAjax()
     {
+        if (!function_exists('wc_get_order')) { return; }
+        if (!check_ajax_referer('order-item', 'security', false) || !current_user_can('edit_shop_orders')) {
+            return;
+        }
         // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Preserve native monetary strings for full-draft validation; scalar controls are validated below.
         $input = wp_unslash($_POST);
         $id = isset($input['order_id']) && is_scalar($input['order_id']) ? absint($input['order_id']) : 0;
         $order = wc_get_order($id);
         if (!$order || $order->get_payment_method() !== 'paymos') { return; }
-        if (!check_ajax_referer('order-item', 'security', false)
-            || !current_user_can('edit_shop_orders') || !current_user_can('edit_shop_order', $id)) {
+        if (!self::canRefundOrder($id)) {
             wp_send_json_error(array('error' => __('You do not have permission to refund this order.', 'paymos-for-woocommerce')), 200);
             return;
         }
@@ -85,6 +110,7 @@ final class RefundAdapter implements NativeRefundProjectorInterface
 
     public static function managedAjax()
     {
+        if (!function_exists('wc_get_order')) { return; }
         if (!check_ajax_referer('order-item', 'security', false)
             || !current_user_can('edit_shop_orders')) {
             wp_send_json_error(array('error' => __('You do not have permission to refund this order.', 'paymos-for-woocommerce')), 200);
@@ -93,7 +119,7 @@ final class RefundAdapter implements NativeRefundProjectorInterface
         // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Preserve unexpected amount fields for downstream rejection and exact native values; validate scalar controls separately.
         $input = wp_unslash($_POST);
         $id = isset($input['order_id']) && is_scalar($input['order_id']) ? absint($input['order_id']) : 0;
-        if (!current_user_can('edit_shop_order', $id)) {
+        if (!self::canRefundOrder($id)) {
             wp_send_json_error(array('error' => __('You do not have permission to refund this order.', 'paymos-for-woocommerce')), 200);
             return;
         }
@@ -307,8 +333,19 @@ final class RefundAdapter implements NativeRefundProjectorInterface
 
     public static function guardRefundSave($refund)
     {
+        if (!function_exists('wc_get_order')) { return; }
         $order = wc_get_order($refund->get_parent_id());
         if (!$order || $order->get_payment_method() !== 'paymos') { return; }
+        if (self::$finalizing !== null && self::$finalizing->paymentKey() === (string) $order->get_id()) { return; }
+        if (method_exists($refund, 'get_id') && (int) $refund->get_id() > 0
+            && method_exists($refund, 'get_meta') && (string) $refund->get_meta('_paymos_refund_operation_id', true) !== ''
+            && method_exists($refund, 'get_changes')) {
+            $changes = $refund->get_changes();
+            if (is_array($changes)
+                && count(array_intersect(array_keys($changes), array('amount', 'currency', 'total', 'parent_id'))) === 0) {
+                return;
+            }
+        }
         self::assertFinalizing($order->get_id());
     }
 
@@ -412,7 +449,9 @@ final class RefundAdapter implements NativeRefundProjectorInterface
     public static function callback($result, $server, $request)
     {
         if ($result !== null || $request->get_route() !== '/paymos/v1/webhook' || $request->get_method() !== 'POST') { return $result; }
-        $body = json_decode($request->get_body(), true);
+        $rawBody = $request->get_body();
+        if (!is_string($rawBody) || $rawBody === '') { return $result; }
+        $body = json_decode($rawBody, true);
         if (!is_array($body) || !isset($body['event_type']) || !is_string($body['event_type'])
             || strpos($body['event_type'], 'withdrawal.') !== 0) { return $result; }
         return (new self())->handleCallback($request);
@@ -420,10 +459,13 @@ final class RefundAdapter implements NativeRefundProjectorInterface
 
     public function handleCallback($request)
     {
+        if (!function_exists('wc_get_order')) {
+            return new \WP_REST_Response(array('error' => 'service_unavailable'), 503);
+        }
         $events = new EventStore();
         try {
             $verified = (new MultiEnvironmentWebhookVerifier(Config::webhook_secrets(), $events))
-                ->process($request->get_header('x-webhook-signature'), $request->get_body());
+                ->process($request->get_header('x-webhook-signature'), (string) $request->get_body());
             $event = $verified->event()->toArray();
             if (strpos($verified->event()->type(), 'withdrawal.') !== 0) {
                 throw new \RuntimeException('refund_callback_type_invalid');
@@ -460,7 +502,7 @@ final class RefundAdapter implements NativeRefundProjectorInterface
         } catch (\Paymos\Exception\TimestampSkewException $error) {
             return new \WP_REST_Response(array('error' => 'bad_timestamp'), 401);
         } catch (\Throwable $error) {
-            try { $events->release(); } catch (\RuntimeException $releaseError) { /* Keep the retryable response. */ }
+            try { $events->release(); } catch (\Throwable $releaseError) { /* Keep the retryable response. */ }
             Logger::error('Paymos refund callback failed: ' . $error->getMessage());
             return new \WP_REST_Response(array('error' => 'refund_retry_required'), 409);
         }
@@ -468,6 +510,7 @@ final class RefundAdapter implements NativeRefundProjectorInterface
 
     public static function run()
     {
+        if (!function_exists('wc_get_order')) { return; }
         $adapter = new self();
         $cursor = get_option('paymos_woocommerce_refund_cursor', null);
         $page = $adapter->store->listDue(new \DateTimeImmutable('now'), 100, is_string($cursor) ? $cursor : null);
@@ -610,9 +653,19 @@ final class RefundAdapter implements NativeRefundProjectorInterface
 
     public static function panel($order)
     {
-        if ($order->get_payment_method() !== 'paymos' || !current_user_can('edit_shop_order', $order->get_id())) { return; }
+        if ($order->get_payment_method() !== 'paymos' || !self::canRefundOrder((int) $order->get_id())) { return; }
         $adapter = new self();
         $tokens = array(RefundStates::FULL => wp_generate_uuid4(), RefundStates::OVERPAYMENT => wp_generate_uuid4());
+        $labels = array(
+            'operation_id' => __('Operation ID', 'paymos-for-woocommerce'),
+            'mode' => __('Mode', 'paymos-for-woocommerce'),
+            'cash_state' => __('Cash status', 'paymos-for-woocommerce'),
+            'native_state' => __('Order status', 'paymos-for-woocommerce'),
+            'review_reason' => __('Review reason', 'paymos-for-woocommerce'),
+            'crypto_amount' => __('Crypto amount', 'paymos-for-woocommerce'),
+            'crypto_asset' => __('Crypto asset', 'paymos-for-woocommerce'),
+            'native_amount' => __('Order amount', 'paymos-for-woocommerce'),
+        );
         try {
             RefundIntentStore::install();
             $intents = $adapter->store->forPayment((string) $order->get_id());
@@ -622,8 +675,11 @@ final class RefundAdapter implements NativeRefundProjectorInterface
                     $tokens[$intent->mode()] = $intent->toArray()['request_token'];
                 }
                 echo '<dl>';
-                foreach ($adapter->view($intent) as $value) {
-                    if ($value !== null) { echo '<dt>' . esc_html__('Refund', 'paymos-for-woocommerce') . '</dt><dd><code>' . esc_html($value) . '</code></dd>'; }
+                foreach ($adapter->view($intent) as $field => $value) {
+                    if ($value !== null) {
+                        $label = isset($labels[$field]) ? $labels[$field] : __('Refund', 'paymos-for-woocommerce');
+                        echo '<dt>' . esc_html($label) . '</dt><dd><code>' . esc_html((string) $value) . '</code></dd>';
+                    }
                 }
                 echo '</dl>';
             }
@@ -634,7 +690,14 @@ final class RefundAdapter implements NativeRefundProjectorInterface
                     $cash['amount'], $cash['currency'] . '/' . $cash['network'], $row['review_reason'] ?? ''))) . '</code></p>';
             }
             echo '<p id="paymos-refund-summary"></p><p id="paymos-refund-error" role="alert"></p><button type="button" disabled class="button" id="paymos-overpayment">' . esc_html__('Refund overpayment', 'paymos-for-woocommerce') . '</button></div>';
-            $settings = array('order_id' => $order->get_id(), 'security' => wp_create_nonce('order-item'), 'tokens' => $tokens, 'calculated' => __('Calculated by Paymos before the refund is sent.', 'paymos-for-woocommerce'));
+            $settings = array(
+                'order_id' => $order->get_id(),
+                'security' => wp_create_nonce('order-item'),
+                'tokens' => $tokens,
+                'calculated' => __('Calculated by Paymos before the refund is sent.', 'paymos-for-woocommerce'),
+                'request_failed' => __('The refund was not started. With Debug logging on, the reason is written to the WooCommerce logs.', 'paymos-for-woocommerce'),
+                'summary_failed' => __('Paymos refunds could not be loaded. Reload the page to try again.', 'paymos-for-woocommerce'),
+            );
             wp_register_script('paymos-woocommerce-refunds', false, array('jquery'), PAYMOS_WC_PLUGIN_VERSION, true);
             wp_enqueue_script('paymos-woocommerce-refunds');
             wp_add_inline_script('paymos-woocommerce-refunds', 'jQuery(function($){var p=' . wp_json_encode($settings) . ';
@@ -643,11 +706,14 @@ final class RefundAdapter implements NativeRefundProjectorInterface
                     d.set("paymos_refund_token",p.tokens.full);o.data=d.toString();
                 });
                 $(document).ajaxComplete(function(e,x){if(x.responseJSON&&x.responseJSON.paymos_refund)window.location.reload();});
-                function refundError(r){if(r.data&&r.data.error)$("#paymos-refund-error").text(r.data.error);}
-                $("#paymos-overpayment").on("click",function(){var b=$(this);b.prop("disabled",true);$("#paymos-refund-error").text("");$.post(ajaxurl,{action:"paymos_refund",order_id:p.order_id,security:p.security,paymos_refund_token:p.tokens.overpayment},function(r){if(r.paymos_refund){window.location.reload();return;}refundError(r);b.prop("disabled",false);});});
-                $.post(ajaxurl,{action:"paymos_refund",mode:"summary",order_id:p.order_id,security:p.security},function(r){if(r.success){var a=r.data.refund_asset||{};
-                    $("#paymos-refund-summary").text("' . esc_js(__('Full refund:', 'paymos-for-woocommerce')) . ' "+(r.data.full_refund_amount===null?p.calculated:(r.data.full_refund_amount||"0"))+" / ' . esc_js(__('Overpayment:', 'paymos-for-woocommerce')) . ' "+(r.data.overpayment_refund_amount===null?p.calculated:(r.data.overpayment_refund_amount||"0"))+" "+(a.currency||"")+"/"+(a.network||""));
-                    $("#paymos-overpayment").prop("disabled",r.data.can_refund_overpayment!==true);}else{refundError(r);}});
+                function refundError(r,fallback){$("#paymos-refund-error").text((r&&r.data&&r.data.error)?r.data.error:fallback);}
+                $("#paymos-overpayment").on("click",function(){var b=$(this);b.prop("disabled",true);$("#paymos-refund-error").text("");$.post(ajaxurl,{action:"paymos_refund",order_id:p.order_id,security:p.security,paymos_refund_token:p.tokens.overpayment},function(r){if(r&&r.paymos_refund){window.location.reload();return;}refundError(r,p.request_failed);b.prop("disabled",false);}).fail(function(){$("#paymos-refund-error").text(p.request_failed);b.prop("disabled",false);});});
+                $.post(ajaxurl,{action:"paymos_refund",mode:"summary",order_id:p.order_id,security:p.security},function(r){if(r&&r.success&&r.data){var a=r.data.refund_asset||{};
+                    var asset=(a.currency&&a.network)?(" "+a.currency+"/"+a.network):(a.currency?(" "+a.currency):"");
+                    var fullAmt=r.data.full_refund_amount==null?p.calculated:(r.data.full_refund_amount||"0");
+                    var overAmt=r.data.overpayment_refund_amount==null?p.calculated:(r.data.overpayment_refund_amount||"0");
+                    $("#paymos-refund-summary").text("' . esc_js(__('Full refund:', 'paymos-for-woocommerce')) . ' "+fullAmt+" / ' . esc_js(__('Overpayment:', 'paymos-for-woocommerce')) . ' "+overAmt+asset);
+                    $("#paymos-overpayment").prop("disabled",r.data.can_refund_overpayment!==true);}else{refundError(r,p.summary_failed);}}).fail(function(){$("#paymos-refund-error").text(p.summary_failed);});
             });');
         } catch (\Throwable $error) {
             echo '<p>' . esc_html__('Paymos refunds could not be loaded. Reload the page to try again.', 'paymos-for-woocommerce') . '</p>';
@@ -740,26 +806,79 @@ final class RefundAdapter implements NativeRefundProjectorInterface
         $qty = $this->inputMap($input, 'line_item_qtys');
         $totals = $this->inputMap($input, 'line_item_totals');
         $taxes = $this->inputMap($input, 'line_item_tax_totals');
-        if ($qty || $totals || $taxes) {
+        if ($this->hasLineItemSelection($qty, $totals, $taxes)) {
+            $lineItemIds = array();
             foreach ($order->get_items(array('line_item', 'fee', 'shipping')) as $id => $item) {
-                $itemTaxes = $item->get_taxes()['total'];
-                if (!isset($totals[$id]) || !AmountGuard::amountsEqual((string) $totals[$id], (string) $item->get_total())
-                    || !isset($qty[$id]) || !AmountGuard::amountsEqual((string) $qty[$id], (string) $item->get_quantity())) {
+                $isLineItem = !method_exists($item, 'get_type') || (string) $item->get_type() === 'line_item';
+                $rawTaxes = $item->get_taxes();
+                $itemTaxes = is_array($rawTaxes['total'] ?? null) ? $rawTaxes['total'] : array();
+                $expectedTotal = AmountGuard::normalizeDecimal((string) $item->get_total());
+                if ($expectedTotal === null) {
+                    throw new \RuntimeException('refund_native_amount_invalid');
+                }
+                $submittedTotal = (array_key_exists($id, $totals) && $totals[$id] !== '' && $totals[$id] !== null)
+                    ? $this->normalizeNativeDecimal($totals[$id]) : '0';
+                if ($submittedTotal === null || !AmountGuard::amountsEqual($submittedTotal, $expectedTotal)) {
                     throw new \RuntimeException('refund_partial_draft_rejected');
                 }
-                foreach ($itemTaxes as $taxId => $tax) {
-                    if (!isset($taxes[$id][$taxId]) || !AmountGuard::amountsEqual((string) $taxes[$id][$taxId], (string) $tax)) {
-                        throw new \RuntimeException('refund_partial_tax_rejected');
+                if ($isLineItem) {
+                    $lineItemIds[$id] = true;
+                    $submittedQty = (array_key_exists($id, $qty) && $qty[$id] !== '' && $qty[$id] !== null)
+                        ? $this->normalizeNativeDecimal($qty[$id]) : null;
+                    if ($submittedQty === null || !AmountGuard::amountsEqual($submittedQty, (string) $item->get_quantity())) {
+                        throw new \RuntimeException('refund_partial_draft_rejected');
                     }
                 }
-                if (isset($taxes[$id]) && count($taxes[$id]) !== count($itemTaxes)) {
-                    throw new \RuntimeException('refund_foreign_tax_rejected');
+                $submittedTaxes = array();
+                if (array_key_exists($id, $taxes)) {
+                    if (!is_array($taxes[$id])) {
+                        throw new \RuntimeException('refund_native_items_invalid');
+                    }
+                    $submittedTaxes = $taxes[$id];
                 }
-                $draft['line_items'][$id] = array('qty' => (string) $item->get_quantity(),
-                    'refund_total' => (string) $item->get_total(), 'refund_tax' => $itemTaxes);
+                $draftTaxes = array();
+                foreach ($itemTaxes as $taxId => $tax) {
+                    $expectedTax = ($tax === '' || $tax === null) ? '0' : AmountGuard::normalizeDecimal((string) $tax);
+                    if ($expectedTax === null) {
+                        throw new \RuntimeException('refund_native_amount_invalid');
+                    }
+                    $submittedTax = (array_key_exists($taxId, $submittedTaxes) && $submittedTaxes[$taxId] !== '' && $submittedTaxes[$taxId] !== null)
+                        ? $this->normalizeNativeDecimal($submittedTaxes[$taxId]) : '0';
+                    if ($submittedTax === null || !AmountGuard::amountsEqual($submittedTax, $expectedTax)) {
+                        throw new \RuntimeException('refund_partial_tax_rejected');
+                    }
+                    if (!AmountGuard::amountsEqual($expectedTax, '0')) {
+                        $draftTaxes[$taxId] = (string) $tax;
+                    }
+                }
+                foreach ($submittedTaxes as $taxId => $taxVal) {
+                    if (array_key_exists($taxId, $itemTaxes)) {
+                        continue;
+                    }
+                    if (!$this->isZeroOrEmptyNativeValue($taxVal)) {
+                        throw new \RuntimeException('refund_foreign_tax_rejected');
+                    }
+                }
+                $entry = array('refund_total' => (string) $item->get_total(), 'refund_tax' => $draftTaxes);
+                if ($isLineItem) {
+                    $entry = array('qty' => (string) $item->get_quantity()) + $entry;
+                }
+                $draft['line_items'][$id] = $entry;
             }
-            if (count($qty) !== count($draft['line_items']) || count($totals) !== count($draft['line_items'])) {
-                throw new \RuntimeException('refund_foreign_items_rejected');
+            foreach ($qty as $id => $value) {
+                if (!isset($draft['line_items'][$id]) || (!isset($lineItemIds[$id]) && !$this->isZeroOrEmptyNativeValue($value))) {
+                    throw new \RuntimeException('refund_foreign_items_rejected');
+                }
+            }
+            foreach ($totals as $id => $value) {
+                if (!isset($draft['line_items'][$id])) {
+                    throw new \RuntimeException('refund_foreign_items_rejected');
+                }
+            }
+            foreach ($taxes as $id => $taxMap) {
+                if (!isset($draft['line_items'][$id])) {
+                    throw new \RuntimeException('refund_foreign_items_rejected');
+                }
             }
         } elseif ($draft['restock_items']) {
             throw new \RuntimeException('refund_restock_items_missing');
@@ -770,33 +889,193 @@ final class RefundAdapter implements NativeRefundProjectorInterface
 
     private function assertInput(array $draft, array $input)
     {
+        $submittedAmount = isset($input['refund_amount']) && is_scalar($input['refund_amount'])
+            ? $this->normalizeNativeDecimal($input['refund_amount']) : null;
+        $submittedRefunded = array_key_exists('refunded_amount', $input) && $input['refunded_amount'] !== '' && $input['refunded_amount'] !== null
+            ? (is_scalar($input['refunded_amount']) ? $this->normalizeNativeDecimal($input['refunded_amount']) : null)
+            : '0';
+        $submittedReason = array_key_exists('refund_reason', $input)
+            ? (is_string($input['refund_reason']) ? sanitize_text_field($input['refund_reason']) : null)
+            : '';
         if (!isset($input['api_refund']) || $input['api_refund'] !== 'true'
-            || !isset($input['refund_amount']) || !is_scalar($input['refund_amount'])
-            || !AmountGuard::amountsEqual((string) $input['refund_amount'], $draft['amount_decimal'])
-            || (isset($input['refunded_amount']) && !AmountGuard::amountsEqual((string) $input['refunded_amount'], '0'))
-            || (isset($input['refund_reason']) && sanitize_text_field($input['refund_reason']) !== $draft['reason'])
+            || $submittedAmount === null
+            || !AmountGuard::amountsEqual($submittedAmount, $draft['amount_decimal'])
+            || $submittedRefunded === null
+            || !AmountGuard::amountsEqual($submittedRefunded, '0')
+            || $submittedReason !== $draft['reason']
             || ((isset($input['restock_refunded_items']) && $input['restock_refunded_items'] === 'true') !== $draft['restock_items'])) {
             throw new \RuntimeException('refund_full_native_input_required');
         }
         $qty = $this->inputMap($input, 'line_item_qtys');
         $totals = $this->inputMap($input, 'line_item_totals');
         $taxes = $this->inputMap($input, 'line_item_tax_totals');
+        $hasSelection = $this->hasLineItemSelection($qty, $totals, $taxes);
+        if (!$draft['line_items']) {
+            if ($hasSelection) {
+                throw new \RuntimeException('refund_request_conflict');
+            }
+            return;
+        }
+        if (!$hasSelection) {
+            throw new \RuntimeException('refund_request_conflict');
+        }
+        foreach ($qty as $id => $value) {
+            if (!isset($draft['line_items'][$id])
+                || (!array_key_exists('qty', $draft['line_items'][$id]) && !$this->isZeroOrEmptyNativeValue($value))) {
+                throw new \RuntimeException('refund_request_conflict');
+            }
+        }
+        foreach ($totals as $id => $value) {
+            if (!isset($draft['line_items'][$id])) {
+                throw new \RuntimeException('refund_request_conflict');
+            }
+        }
         foreach ($taxes as $id => $values) {
-            if (!isset($draft['line_items'][$id]) || !is_array($values)
-                || count($values) !== count($draft['line_items'][$id]['refund_tax'])) {
+            if (!isset($draft['line_items'][$id]) || !is_array($values)) {
                 throw new \RuntimeException('refund_request_conflict');
             }
         }
         foreach ($draft['line_items'] as $id => $item) {
-            if (!isset($qty[$id], $totals[$id]) || !AmountGuard::amountsEqual((string) $qty[$id], $item['qty'])
-                || !AmountGuard::amountsEqual((string) $totals[$id], $item['refund_total'])
-                || ($item['refund_tax'] && (!isset($taxes[$id]) || $taxes[$id] != $item['refund_tax']))) {
+            if (array_key_exists('qty', $item)) {
+                $submittedQty = (array_key_exists($id, $qty) && $qty[$id] !== '' && $qty[$id] !== null)
+                    ? $this->normalizeNativeDecimal($qty[$id]) : null;
+                if ($submittedQty === null || !AmountGuard::amountsEqual($submittedQty, (string) $item['qty'])) {
+                    throw new \RuntimeException('refund_request_conflict');
+                }
+            }
+            $submittedTotal = (array_key_exists($id, $totals) && $totals[$id] !== '' && $totals[$id] !== null)
+                ? $this->normalizeNativeDecimal($totals[$id]) : '0';
+            if ($submittedTotal === null || !AmountGuard::amountsEqual($submittedTotal, (string) $item['refund_total'])) {
                 throw new \RuntimeException('refund_request_conflict');
             }
+            $expectedTaxes = isset($item['refund_tax']) && is_array($item['refund_tax']) ? $item['refund_tax'] : array();
+            $submittedTaxes = isset($taxes[$id]) && is_array($taxes[$id]) ? $taxes[$id] : array();
+            foreach ($expectedTaxes as $taxId => $taxVal) {
+                $expectedTax = ($taxVal === '' || $taxVal === null) ? '0' : AmountGuard::normalizeDecimal((string) $taxVal);
+                $submittedTax = (array_key_exists($taxId, $submittedTaxes) && $submittedTaxes[$taxId] !== '' && $submittedTaxes[$taxId] !== null)
+                    ? $this->normalizeNativeDecimal($submittedTaxes[$taxId]) : '0';
+                if ($expectedTax === null || $submittedTax === null || !AmountGuard::amountsEqual($submittedTax, $expectedTax)) {
+                    throw new \RuntimeException('refund_request_conflict');
+                }
+            }
+            foreach ($submittedTaxes as $taxId => $taxVal) {
+                if (array_key_exists($taxId, $expectedTaxes)) {
+                    continue;
+                }
+                if (!$this->isZeroOrEmptyNativeValue($taxVal)) {
+                    throw new \RuntimeException('refund_request_conflict');
+                }
+            }
         }
-        if (count($qty) !== count($draft['line_items']) || count($totals) !== count($draft['line_items'])) {
-            throw new \RuntimeException('refund_request_conflict');
+    }
+
+    private function normalizeNativeDecimal($value): ?string
+    {
+        if (is_int($value)) {
+            return AmountGuard::normalizeDecimal($value);
         }
+        if (is_float($value)) {
+            return is_finite($value) ? AmountGuard::normalizeDecimal($value) : null;
+        }
+        if (!is_string($value)) {
+            return null;
+        }
+        $raw = trim($value);
+        if ($raw === '') {
+            return null;
+        }
+        $sign = '';
+        if ($raw[0] === '+' || $raw[0] === '-') {
+            $sign = $raw[0] === '-' ? '-' : '';
+            $raw = substr($raw, 1);
+        }
+        if ($raw === '') {
+            return null;
+        }
+        $decSep = function_exists('wc_get_price_decimal_separator') ? (string) wc_get_price_decimal_separator() : '.';
+        if ($decSep === '') {
+            $decSep = '.';
+        }
+        $thouSep = function_exists('wc_get_price_thousand_separator') ? (string) wc_get_price_thousand_separator() : '';
+        $isSpaceThou = in_array($thouSep, array(' ', "\xc2\xa0", "\xe2\x80\xaf", '&nbsp;', '&#160;'), true);
+        $thouRegex = $isSpaceThou ? '(?: |\xC2\xA0|\xE2\x80\xAF)' : ($thouSep !== '' ? preg_quote($thouSep, '/') : '');
+        $decimals = function_exists('wc_get_price_decimals') ? (int) wc_get_price_decimals() : 2;
+
+        if (preg_match('/^(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)$/D', $raw)) {
+            if ($decSep !== '.' && $thouSep === '.' && $decimals === 0 && preg_match('/^[0-9]{1,3}\.[0-9]{3}$/D', $raw)) {
+                $clean = $sign . str_replace('.', '', $raw);
+            } else {
+                $clean = $sign . $raw;
+            }
+            $formatted = function_exists('wc_format_decimal') ? wc_format_decimal($clean, false) : $clean;
+            return AmountGuard::normalizeDecimal($formatted);
+        }
+
+        $hasDec = strpos($raw, $decSep) !== false;
+        if ($hasDec) {
+            if (substr_count($raw, $decSep) > 1) {
+                return null;
+            }
+            list($intPart, $fracPart) = explode($decSep, $raw, 2);
+            if (!preg_match('/^[0-9]*$/D', $fracPart) || ($intPart === '' && $fracPart === '')) {
+                return null;
+            }
+        } else {
+            $intPart = $raw;
+            $fracPart = '';
+        }
+
+        if ($intPart !== '' && !preg_match('/^[0-9]+$/D', $intPart)) {
+            if ($thouRegex === '' || $thouSep === $decSep
+                || !preg_match('/^[0-9]{1,3}(?:' . $thouRegex . '[0-9]{3})+$/D', $intPart)) {
+                return null;
+            }
+            $intPart = (string) preg_replace('/' . $thouRegex . '/', '', $intPart);
+        }
+
+        $clean = $sign . $intPart . ($hasDec ? $decSep . $fracPart : '');
+        $formatted = function_exists('wc_format_decimal')
+            ? wc_format_decimal($clean, false)
+            : ($sign . $intPart . ($hasDec ? '.' . $fracPart : ''));
+        return AmountGuard::normalizeDecimal($formatted);
+    }
+
+    private function isZeroOrEmptyNativeValue($value): bool
+    {
+        if ($value === '' || $value === null) {
+            return true;
+        }
+        $normalized = $this->normalizeNativeDecimal($value);
+        if ($normalized === null) {
+            throw new \RuntimeException('refund_native_items_invalid');
+        }
+        return AmountGuard::amountsEqual($normalized, '0');
+    }
+
+    private function hasLineItemSelection(array $qty, array $totals, array $taxes): bool
+    {
+        $selected = false;
+        foreach ($qty as $value) {
+            if (!$this->isZeroOrEmptyNativeValue($value)) {
+                $selected = true;
+            }
+        }
+        foreach ($totals as $value) {
+            if (!$this->isZeroOrEmptyNativeValue($value)) {
+                $selected = true;
+            }
+        }
+        foreach ($taxes as $taxMap) {
+            if (!is_array($taxMap)) {
+                throw new \RuntimeException('refund_native_items_invalid');
+            }
+            foreach ($taxMap as $value) {
+                if (!$this->isZeroOrEmptyNativeValue($value)) {
+                    $selected = true;
+                }
+            }
+        }
+        return $selected;
     }
 
     private function inputMap(array $input, $key): array

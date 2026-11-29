@@ -23,7 +23,9 @@ final class Reconciler
 
         $schedules[self::INTERVAL] = array(
             'interval' => 600,
-            'display' => __('Every 10 minutes', 'paymos-for-woocommerce'),
+            'display' => (function_exists('did_action') && did_action('init'))
+                ? __('Every 10 minutes', 'paymos-for-woocommerce')
+                : 'Every 10 minutes',
         );
 
         return $schedules;
@@ -177,7 +179,7 @@ final class Reconciler
                     if (!$beforePaid && $afterPaid) {
                         $count++;
                     }
-                } catch (\Exception $e) {
+                } catch (\Throwable $e) {
                     Logger::error('Paymos reconcile failed: ' . $e->getMessage(), array(
                         'invoice_id' => $invoiceId,
                         'environment' => $environment,

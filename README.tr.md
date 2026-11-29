@@ -13,7 +13,7 @@ Sipariş yaşam döngüsü alıcının sitenize geri dönmesine bağlı değildi
 ## Gereksinimler
 
 - WordPress 6.5 veya üzeri (7.2'ye kadar test edildi);
-- WooCommerce 8.0 veya üzeri (10.9'a kadar test edildi);
+- WooCommerce 8.0 veya üzeri (11.3'e kadar test edildi);
 - `curl`, `hash`, `json` ve `openssl` uzantıları etkin PHP 7.4 veya üzeri;
 - webhook teslimatı için genel internetten erişilebilen HTTPS mağaza adresi;
 - kontrol panelinde ödemeleri alacak projenin açık olduğu bir Paymos hesabı.

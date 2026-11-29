@@ -20,7 +20,7 @@ webhook arrives and the order updates.
 ## Requirements
 
 - WordPress 6.5 or later (tested to 7.2);
-- WooCommerce 8.0 or later (tested to 10.9);
+- WooCommerce 8.0 or later (tested to 11.3);
 - PHP 7.4 or later with the `curl`, `hash`, `json` and `openssl` extensions;
 - a publicly reachable HTTPS store URL, so the webhook can be delivered;
 - a Paymos account with the receiving project open in the dashboard.

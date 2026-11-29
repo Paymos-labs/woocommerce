@@ -261,7 +261,11 @@ final class Gateway extends \WC_Payment_Gateway
             'currency' => (string) $order->get_currency(),
         ));
 
-        WC()->cart->empty_cart();
+        // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Read-only check so paying an existing order via order-pay does not wipe the customer's active cart.
+        $payingExistingOrder = !empty($_GET['pay_for_order']) || (function_exists('is_wc_endpoint_url') && is_wc_endpoint_url('order-pay'));
+        if (!$payingExistingOrder && function_exists('WC') && WC() && WC()->cart) {
+            WC()->cart->empty_cart();
+        }
 
         return array(
             'result' => 'success',

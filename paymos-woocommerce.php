@@ -3,7 +3,7 @@
  * Plugin Name: Paymos for WooCommerce
  * Plugin URI: https://paymos.io/docs/cms-woocommerce
  * Description: Accept stablecoin payments in WooCommerce through Paymos.
- * Version: 1.10.0
+ * Version: 1.10.1
  * Author: Paymos
  * Author URI: https://paymos.io
  * License: GPL-2.0-or-later
@@ -13,14 +13,14 @@
  * Requires PHP: 7.4
  * Requires Plugins: woocommerce
  * WC requires at least: 8.0
- * WC tested up to: 11.2
+ * WC tested up to: 11.3
  */
 
 defined('ABSPATH') || exit;
 
 define('PAYMOS_WC_PLUGIN_FILE', __FILE__);
 define('PAYMOS_WC_PLUGIN_DIR', plugin_dir_path(__FILE__));
-define('PAYMOS_WC_PLUGIN_VERSION', '1.10.0');
+define('PAYMOS_WC_PLUGIN_VERSION', '1.10.1');
 
 require_once PAYMOS_WC_PLUGIN_DIR . 'includes/Autoloader.php';
 
@@ -35,7 +35,7 @@ add_action('init', static function () {
         false,
         dirname(plugin_basename(PAYMOS_WC_PLUGIN_FILE)) . '/languages'
     );
-});
+}, -1);
 // PAYMOS_BUNDLED_TRANSLATIONS_END
 
 PaymosWooCommerce\ConnectController::register();
@@ -85,9 +85,9 @@ add_action('woocommerce_blocks_loaded', static function () {
     });
 });
 
-add_action('add_meta_boxes', static function () {
-    PaymosWooCommerce\AdminOrderMetaBox::register();
-});
+add_action('add_meta_boxes', static function ($postType = '', $postOrOrderObject = null) {
+    PaymosWooCommerce\AdminOrderMetaBox::register($postType, $postOrOrderObject);
+}, 10, 2);
 
 PaymosWooCommerce\StorefrontHooks::register();
 

@@ -4,7 +4,7 @@ Tags: payments, stablecoin, usdt, usdc, woocommerce
 Requires at least: 6.5
 Tested up to: 7.1
 Requires PHP: 7.4
-Stable tag: 1.9.4
+Stable tag: 1.9.5
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -55,6 +55,12 @@ No. OAuth device authorization is only a one-time credential delivery channel. R
 
 == Changelog ==
 
+= 1.9.5 =
+* fix(paymenter,woocommerce): require php-sdk ^1.12.0 for the refund candidate store
+
+Changed:
+* `composer.json` now requires `paymos/php-sdk` `^1.12.0`, the first SDK release with the `RefundCandidateStoreInterface` that `RefundIntentStore` implements. The release ZIP already bundles a newer SDK, so installed stores see no change.
+
 = 1.9.4 =
 * fix(woocommerce): report definitive Connect refusals instead of retrying
 
@@ -92,8 +98,5 @@ Fixed:
 = 1.8.0 =
 * feat(plugins): add products[] to WooCommerce and EDD (9.1)
 * chore: bundle Paymos PHP SDK v1.11.0
-* chore: rebuild canonical CMS package
-
-= 1.7.9 =
 * chore: rebuild canonical CMS package
 

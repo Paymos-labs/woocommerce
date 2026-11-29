@@ -8,6 +8,13 @@ The public release history also lives at [paymos.io/changelog](https://paymos.io
 
 ## [Unreleased]
 
+## [1.9.5] - 2026-11-29
+
+- fix(paymenter,woocommerce): require php-sdk ^1.12.0 for the refund candidate store
+
+### Changed
+- `composer.json` now requires `paymos/php-sdk` `^1.12.0`, the first SDK release with the `RefundCandidateStoreInterface` that `RefundIntentStore` implements. The release ZIP already bundles a newer SDK, so installed stores see no change.
+
 ## [1.9.4] - 2026-11-28
 
 - fix(woocommerce): report definitive Connect refusals instead of retrying

@@ -8,6 +8,10 @@ The public release history also lives at [paymos.io/changelog](https://paymos.io
 
 ## [Unreleased]
 
+## [1.10.0] - 2026-11-29
+
+- feat(wordpress): prepare WooCommerce, EDD, and GiveWP plugins for WordPress 7.2 and PHP 8.6
+
 ## [1.9.5] - 2026-11-29
 
 - fix(paymenter,woocommerce): require php-sdk ^1.12.0 for the refund candidate store

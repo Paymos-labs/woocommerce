@@ -12,7 +12,7 @@ Paymos 官方 WooCommerce 支付网关插件。为您的独立站结账页接入
 
 ## 环境要求
 
-- WordPress 6.5 及以上版本（已测试至 7.0）；
+- WordPress 6.5 及以上版本（已测试至 7.2）；
 - WooCommerce 8.0 及以上版本（已测试至 10.9）；
 - PHP 7.4 及以上版本，需启用 `curl`、`hash`、`json` 和 `openssl` 扩展；
 - 公网可访问的 HTTPS 商店地址（用于接收 Webhook 回调）；

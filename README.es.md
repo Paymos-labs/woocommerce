@@ -12,7 +12,7 @@ Nada en el ciclo de vida del pedido depende de que el comprador regrese a tu sit
 
 ## Requisitos
 
-- WordPress 6.5 o superior (probado hasta 7.0);
+- WordPress 6.5 o superior (probado hasta 7.2);
 - WooCommerce 8.0 o superior (probado hasta 10.9);
 - PHP 7.4 o superior con las extensiones `curl`, `hash`, `json` y `openssl`;
 - una URL HTTPS accesible públicamente para que puedan entregarse los webhooks;

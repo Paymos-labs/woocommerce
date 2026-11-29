@@ -12,7 +12,7 @@ Nichts im Bestellablauf hängt davon ab, dass der Käufer in den Shop zurückkeh
 
 ## Voraussetzungen
 
-- WordPress 6.5 oder neuer (getestet bis 7.0);
+- WordPress 6.5 oder neuer (getestet bis 7.2);
 - WooCommerce 8.0 oder neuer (getestet bis 10.9);
 - PHP 7.4 oder neuer mit den Erweiterungen `curl`, `hash`, `json` und `openssl`;
 - eine öffentlich erreichbare HTTPS-Shop-URL für die Webhook-Zustellung;

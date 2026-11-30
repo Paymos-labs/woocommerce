@@ -8,6 +8,11 @@ The public release history also lives at [paymos.io/changelog](https://paymos.io
 
 ## [Unreleased]
 
+## [1.10.2] - 2026-11-30
+
+- chore: bundle Paymos PHP SDK v1.13.2
+- chore: rebuild canonical CMS package
+
 ## [1.10.1] - 2026-11-29
 
 - fix(wordpress): harden WooCommerce 11.3, EDD 3.7.3, GiveWP 4.20, and PHP SDK for WP 7.2 and PHP 8.6

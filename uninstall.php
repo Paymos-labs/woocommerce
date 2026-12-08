@@ -9,6 +9,7 @@ $paymosCleanup = static function () {
         'paymos_woocommerce_bootstrap_fingerprint',
         'woocommerce_paymos_settings',
         'paymos_woocommerce_connect_state_v1',
+        'paymos_woocommerce_connect_receipt_v1',
         'paymos_woocommerce_event_schema',
         'paymos_woocommerce_reconcile_waiting_cursor',
         'paymos_woocommerce_reconcile_closed_cursor',

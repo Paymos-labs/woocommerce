@@ -73,6 +73,7 @@ final class ConnectController
                 'verification_url' => $state['verification_url'],
                 'user_code' => $state['user_code'],
                 'interval' => $state['interval'],
+                'expires_in' => (int) $state['expires_in'],
                 'flow_id' => $flowId,
             ));
         } catch (\Throwable $exception) {
@@ -94,6 +95,10 @@ final class ConnectController
             $state = ConnectStateStore::load();
             if (!isset($state['device_code'], $state['flow_id']) || $flowId === ''
                 || !hash_equals($state['flow_id'], $flowId)) {
+                if ($flowId !== '' && ConnectStateStore::isCompleted($flowId)) {
+                    wp_send_json_success(array('status' => 'connected'));
+                    return;
+                }
                 throw new \RuntimeException('No active Paymos connection request.');
             }
 

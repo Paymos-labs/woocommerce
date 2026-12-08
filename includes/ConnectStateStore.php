@@ -12,7 +12,9 @@ defined('ABSPATH') || exit;
 final class ConnectStateStore
 {
     public const OPTION_KEY = 'paymos_woocommerce_connect_state_v1';
+    public const RECEIPT_OPTION_KEY = 'paymos_woocommerce_connect_receipt_v1';
     private const AAD = 'paymos-for-woocommerce-connect-state-v1';
+    private const RECEIPT_TTL_SECONDS = 600;
 
     public static function save(array $state)
     {
@@ -22,6 +24,7 @@ final class ConnectStateStore
         $state['expires_at'] = (int) $state['started_at'] + (int) $state['expires_in'];
         $state['flow_id'] = bin2hex(random_bytes(16));
         return self::locked(static function () use ($state) {
+            delete_option(self::RECEIPT_OPTION_KEY);
             WordPressEncryptedOption::save(self::OPTION_KEY, self::AAD, array('schema' => 1, 'state' => $state));
             return $state['flow_id'];
         });
@@ -30,6 +33,29 @@ final class ConnectStateStore
     public static function load()
     {
         return self::locked(static function () { return self::read(); });
+    }
+
+    /**
+     * Secret-free completion receipt check (BUG-1180): proves that THIS exact flow_id
+     * completed under CAS even if the browser lost the HTTP response carrying status=connected.
+     */
+    public static function isCompleted($flowId)
+    {
+        if (!is_string($flowId) || $flowId === '') {
+            return false;
+        }
+        return self::locked(static function () use ($flowId) {
+            $receipt = get_option(self::RECEIPT_OPTION_KEY, array());
+            if (!is_array($receipt) || !isset($receipt['flow_id'], $receipt['completed_at'])
+                || !is_string($receipt['flow_id'])) {
+                return false;
+            }
+            if ((time() - (int) $receipt['completed_at']) > self::RECEIPT_TTL_SECONDS) {
+                delete_option(self::RECEIPT_OPTION_KEY);
+                return false;
+            }
+            return hash_equals($receipt['flow_id'], $flowId);
+        });
     }
 
     private static function read()
@@ -71,6 +97,13 @@ final class ConnectStateStore
             }
             if ($credentials !== null) {
                 CredentialStore::save($credentials);
+                // Secret-free completion receipt under CAS so a retried poll after a dropped
+                // browser response still recognizes this exact completed flow_id (BUG-1180).
+                update_option(self::RECEIPT_OPTION_KEY, array(
+                    'schema' => 1,
+                    'flow_id' => $flowId,
+                    'completed_at' => time(),
+                ), false);
             }
             WordPressEncryptedOption::delete(self::OPTION_KEY);
             return true;
@@ -86,6 +119,7 @@ final class ConnectStateStore
         try {
             // A previous poll may have cached the old option before a new start.
             wp_cache_delete(self::OPTION_KEY, 'options');
+            wp_cache_delete(self::RECEIPT_OPTION_KEY, 'options');
             wp_cache_delete('alloptions', 'options');
             wp_cache_delete('notoptions', 'options');
             $lock->assertOwned();

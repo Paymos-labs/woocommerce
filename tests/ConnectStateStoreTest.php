@@ -264,3 +264,43 @@ function test_connect_ajax_requires_nonce_and_capability_before_side_effects()
     }
     paymos_reset_test_state();
 }
+
+function test_connect_lost_connected_response_recovers_via_secret_free_receipt_bug1180()
+{
+    paymos_reset_test_state();
+    $flowA = ConnectStateStore::save(paymos_test_connect_state());
+    $_POST = array('flow_id' => $flowA);
+    $credentials = paymos_test_credentials();
+    $GLOBALS['paymos_test_remote_handler'] = static function () use ($credentials) {
+        return array('response' => array('code' => 200), 'headers' => array(),
+            'body' => json_encode(array('paymos_config' => array(
+                'plugin' => 'woocommerce',
+                'source_url' => rtrim(home_url('/'), '/'),
+                'environments' => $credentials,
+            ))));
+    };
+    PaymosWooCommerce\ConnectController::poll();
+    assertSameValue('connected', $GLOBALS['paymos_test_json_response']['data']['status'], 'First poll completes flow A.');
+
+    // Receipt must be secret-free (only schema/flow_id/completed_at).
+    $receipt = get_option(ConnectStateStore::RECEIPT_OPTION_KEY, array());
+    assertSameValue($flowA, $receipt['flow_id'], 'Receipt must record exact completed flow_id.');
+    assertSameValue(false, isset($receipt['credentials']), 'Receipt must never store credentials.');
+
+    // Retrying poll with the SAME flow_id (simulating browser dropping the first HTTP response) recovers without calling Paymos.
+    $GLOBALS['paymos_test_http_requests'] = array();
+    $_POST = array('flow_id' => $flowA);
+    PaymosWooCommerce\ConnectController::poll();
+    assertSameValue(array(), $GLOBALS['paymos_test_http_requests'], 'Receipt recovery must not hit Paymos again.');
+    assertSameValue('connected', $GLOBALS['paymos_test_json_response']['data']['status'], 'Retried poll must receive connected.');
+
+    // A different flow_id must NOT be accepted as connected even though credentials exist.
+    $_POST = array('flow_id' => str_repeat('b', 32));
+    PaymosWooCommerce\ConnectController::poll();
+    assertSameValue(false, $GLOBALS['paymos_test_json_response']['success'], 'Foreign flow_id must fail even when credentials exist.');
+
+    // Starting a new flow clears the old completion receipt.
+    $flowB = ConnectStateStore::save(paymos_test_connect_state());
+    assertSameValue(false, ConnectStateStore::isCompleted($flowA), 'New flow start must clear old receipt.');
+    assertSameValue($flowB, ConnectStateStore::load()['flow_id'], 'New flow must be active.');
+}

@@ -8,6 +8,12 @@ The public release history also lives at [paymos.io/changelog](https://paymos.io
 
 ## [Unreleased]
 
+## [1.10.4] - 2026-12-08
+
+- fix(wave4b1): connect poll recovery, SDK redirect/HTTPS/cursor-cycle guards, release provenance & ops docs (BUG-1180, BUG-1215, BUG-1216, BUG-1226)
+- chore: bundle Paymos PHP SDK v1.13.3
+- chore: rebuild canonical CMS package
+
 ## [1.10.3] - 2026-11-30
 
 - chore: rebuild canonical CMS package

@@ -77,7 +77,7 @@ final class ConnectController
                 'flow_id' => $flowId,
             ));
         } catch (\Throwable $exception) {
-            wp_send_json_error(array('message' => $exception->getMessage()), 400);
+            wp_send_json_error(array('message' => self::safeConnectError($exception)), 400);
         }
     }
 
@@ -112,7 +112,10 @@ final class ConnectController
                 }
                 // A network or server failure says nothing about the device code: keep the request
                 // and let the page poll again until Paymos answers or the request expires locally.
-                wp_send_json_success(array('status' => 'retry', 'message' => $exception->getMessage()));
+                wp_send_json_success(array(
+                    'status' => 'retry',
+                    'message' => __('Temporary error while checking Paymos connection. Retrying…', 'paymos-for-woocommerce'),
+                ));
                 return;
             }
             if ($result['status'] === 'connected') {
@@ -137,8 +140,43 @@ final class ConnectController
             wp_send_json_error(array('message' => 'Paymos connection was denied or expired.'), 409);
         } catch (\Throwable $exception) {
             try { ConnectStateStore::clear($flowId); } catch (\Throwable $cleanupError) { /* Preserve the original failure. */ }
-            wp_send_json_error(array('message' => $exception->getMessage()), 400);
+            wp_send_json_error(array('message' => self::safeConnectError($exception)), 400);
         }
+    }
+
+    private static function safeConnectError(\Throwable $exception)
+    {
+        $fallback = __('Paymos connection failed.', 'paymos-for-woocommerce');
+        if (!$exception instanceof \RuntimeException && !$exception instanceof \InvalidArgumentException) {
+            return $fallback;
+        }
+
+        $message = trim((string) preg_replace('/[\x00-\x1F\x7F]+/', ' ', $exception->getMessage()));
+        $allowedExact = array(
+            'No active Paymos connection request.',
+            'Paymos connection response does not match this store.',
+            'Paymos connection request was replaced.',
+            'Paymos CMS and HTTPS store URL are required.',
+            'Paymos device code is required.',
+            'Paymos connection could not be started.',
+            'Paymos returned an invalid device authorization response.',
+            'Paymos returned an untrusted verification URL.',
+            'Paymos returned no CMS configuration.',
+            'Paymos returned an invalid CMS configuration.',
+            'Paymos connection failed.',
+            'WordPress site URL must use HTTPS.',
+        );
+        if (in_array($message, $allowedExact, true)) {
+            return $message;
+        }
+        if (strpos($message, 'Paymos connection failed: ') === 0) {
+            $detail = trim(substr($message, strlen('Paymos connection failed: ')));
+            if ($detail !== '' && strlen($detail) <= 240) {
+                return 'Paymos connection failed: ' . $detail;
+            }
+        }
+
+        return $fallback;
     }
 
     private static function authorizeAjax()

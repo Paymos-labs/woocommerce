@@ -88,8 +88,8 @@ function test_r31_connect_stale_poll_cannot_clear_or_install_credentials()
         assertSameValue('device-B', ConnectStateStore::load()['device_code'], 'B keeps its device code.');
         assertSameValue($original, PaymosWooCommerce\CredentialStore::load(), 'Stale success must not install A credentials.');
         if ($result === 'transport') {
-            assertSameValue(array('success' => true, 'data' => array('status' => 'retry', 'message' => 'connection lost')),
-                $GLOBALS['paymos_test_json_response'], 'A lost connection must ask the page to poll again.');
+            assertSameValue(array('success' => true, 'data' => array('status' => 'retry', 'message' => 'Temporary error while checking Paymos connection. Retrying…')),
+                $GLOBALS['paymos_test_json_response'], 'A lost connection must ask the page to poll again without leaking raw exception details.');
         } else {
             assertSameValue(false, $GLOBALS['paymos_test_json_response']['success'], 'Stale poll must report failure.');
         }
@@ -104,8 +104,8 @@ function test_connect_transport_error_keeps_the_flow()
     $GLOBALS['paymos_test_remote_handler'] = static function () { throw new RuntimeException('connection lost'); };
     PaymosWooCommerce\ConnectController::poll();
     assertSameValue(1, count($GLOBALS['paymos_test_http_requests']), 'The poll must reach Paymos once.');
-    assertSameValue(array('success' => true, 'data' => array('status' => 'retry', 'message' => 'connection lost')),
-        $GLOBALS['paymos_test_json_response'], 'A transport error must ask the page to poll again with its reason.');
+    assertSameValue(array('success' => true, 'data' => array('status' => 'retry', 'message' => 'Temporary error while checking Paymos connection. Retrying…')),
+        $GLOBALS['paymos_test_json_response'], 'A transport error must ask the page to poll again with a safe retry message.');
     assertSameValue($flow, ConnectStateStore::load()['flow_id'], 'A transport error must keep the connection request.');
     assertSameValue('device-secret-code', ConnectStateStore::load()['device_code'], 'The same device code is polled again.');
 }

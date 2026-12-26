@@ -8,6 +8,10 @@ The public release history also lives at [paymos.io/changelog](https://paymos.io
 
 ## [Unreleased]
 
+## [1.10.6] - 2026-12-26
+
+- chore: bundle Paymos PHP SDK v1.13.4
+
 ## [1.10.5] - 2026-12-16
 
 - fix(plugins): sanitize raw exception messages in legacy CMS HTTP controllers and promote addons.ddev.com LIVE

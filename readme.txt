@@ -4,7 +4,7 @@ Tags: payments, stablecoin, usdt, usdc, woocommerce
 Requires at least: 6.5
 Tested up to: 7.2
 Requires PHP: 7.4
-Stable tag: 1.10.5
+Stable tag: 1.10.6
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -55,6 +55,9 @@ No. OAuth device authorization is only a one-time credential delivery channel. R
 
 == Changelog ==
 
+= 1.10.6 =
+* chore: bundle Paymos PHP SDK v1.13.4
+
 = 1.10.5 =
 * fix(plugins): sanitize raw exception messages in legacy CMS HTTP controllers and promote addons.ddev.com LIVE
 
@@ -92,8 +95,4 @@ Fixed:
 
 = 1.9.3 =
 * chore: rebuild canonical CMS package
-
-= 1.9.2 =
-* docs(plugins): add 6-language READMEs (EN/zh-CN/ru/es/de/tr) and YouTube walkthrough previews across all 25 Paymos-labs repos
-* chore: bundle Paymos PHP SDK v1.13.0
 

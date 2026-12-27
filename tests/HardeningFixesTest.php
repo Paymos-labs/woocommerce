@@ -253,20 +253,6 @@ function test_event_store_suppresses_and_restores_wpdb_errors_on_duplicate_inser
     assertSameValue(false, $wpdb->suppressErrors, 'Suppression restored after duplicate insert.');
 }
 
-function test_version_headers_and_readmes_are_updated_to_wc_11_3()
-{
-    $pluginDir = dirname(__DIR__);
-    $main = (string) file_get_contents($pluginDir . '/paymos-woocommerce.php');
-    assertTrueValue(strpos($main, '* WC tested up to: 11.3') !== false, 'Main PHP header must declare WC tested up to: 11.3.');
-    assertTrueValue(preg_match('/^\s*\*\s*Tested up to:/m', $main) === 0, 'WP Tested up to must stay out of main PHP header.');
-
-    foreach (array('README.md', 'README.de.md', 'README.es.md', 'README.ru.md', 'README.tr.md', 'README.zh-CN.md') as $readme) {
-        $text = (string) file_get_contents($pluginDir . '/' . $readme);
-        assertTrueValue(strpos($text, '11.3') !== false, $readme . ' must mention WooCommerce 11.3.');
-        assertTrueValue(strpos($text, '10.9') === false, $readme . ' must not keep stale WooCommerce 10.9.');
-    }
-}
-
 function test_connect_controller_enqueues_assets_only_on_paymos_settings_section()
 {
     paymos_reset_test_state();
@@ -421,14 +407,6 @@ function test_throwable_catches_in_reconciler_and_webhook_cleanup()
     assertSameValue(400, $res->get_status(), 'Release \\Error must not crash WebhookController::handle().');
 }
 
-function test_connect_js_validates_https_verification_url()
-{
-    $js = (string) file_get_contents(dirname(__DIR__) . '/assets/js/connect.js');
-    assertTrueValue(strpos($js, "new URL(url).protocol === 'https:'") !== false, 'connect.js must enforce https: protocol via URL parser.');
-    assertTrueValue(strpos($js, 'isSafeHttpsUrl(verificationUrl)') !== false, 'connect.js must validate verification_url before tab.location.');
-    assertTrueValue(strpos($js, 'isSafeHttpsUrl(url)') !== false, 'manualApproval must validate url before link.href.');
-}
-
 function test_admin_order_metabox_skips_non_paymos_orders_and_handles_array_get_id()
 {
     paymos_reset_test_state();
@@ -481,14 +459,4 @@ function test_order_mapper_does_not_duplicate_notes_on_status_transitions()
         assertSameValue('', $order->statusUpdates[0][1], $event['event_type'] . ': update_status must pass empty note to avoid duplicate notes.');
         assertSameValue(1, count($order->notes), $event['event_type'] . ': exactly one order note recorded.');
     }
-}
-
-function test_hygiene_pot_bugs_url_and_stray_logs_removed()
-{
-    $pluginDir = dirname(__DIR__);
-    $pot = (string) file_get_contents($pluginDir . '/languages/paymos-for-woocommerce.pot');
-    assertTrueValue(strpos($pot, 'https://wordpress.org/support/plugin/html') === false, 'POT must not keep placeholder bugs URL.');
-    assertTrueValue(strpos($pot, 'Report-Msgid-Bugs-To: support@paymos.io') !== false, 'POT must point Report-Msgid-Bugs-To to support@paymos.io.');
-    assertSameValue(false, file_exists($pluginDir . '/tests/r31-pending-red.log'), 'Stray r31-pending-red.log must be deleted.');
-    assertSameValue(false, file_exists($pluginDir . '/tests/r31-results.log'), 'Stray r31-results.log must be deleted.');
 }

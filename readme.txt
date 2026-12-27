@@ -4,7 +4,7 @@ Tags: payments, stablecoin, usdt, usdc, woocommerce
 Requires at least: 6.5
 Tested up to: 7.2
 Requires PHP: 7.4
-Stable tag: 1.10.6
+Stable tag: 1.10.7
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -55,6 +55,9 @@ No. OAuth device authorization is only a one-time credential delivery channel. R
 
 == Changelog ==
 
+= 1.10.7 =
+* chore: bundle Paymos PHP SDK v1.14.0
+
 = 1.10.6 =
 * chore: bundle Paymos PHP SDK v1.13.4
 
@@ -92,7 +95,4 @@ Changed:
 
 Fixed:
 * **Connect hid a definitive refusal behind "retry" (`ConnectController`):** Any error while polling Paymos Connect, including the server's own refusal (for example the limit of 10 webhook endpoints) or a success without a usable configuration, was answered as `retry`, so the page polled until the request expired and "No active Paymos connection request" replaced the reason. Only network failures, 408, 429 and 5xx are retried now; any other answer ends the request and shows its reason.
-
-= 1.9.3 =
-* chore: rebuild canonical CMS package
 

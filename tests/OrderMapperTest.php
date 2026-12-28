@@ -368,3 +368,88 @@ function test_r31_paid_retry_repairs_metadata_after_native_completion_save_failu
     assertSameValue(0, $order->completionCalls, 'Metadata recovery must not complete native payment again.');
     assertSameValue(1, $order->saveCalls, 'Exactly one projection save.');
 }
+
+function test_order_mapper_blocks_cross_environment_settlement_and_is_idempotent()
+{
+    // Sandbox order while active mode is live -> on-hold + idempotent note, never payment_complete().
+    paymos_reset_test_state();
+    paymos_set_option(\PaymosWooCommerce\Config::OPTION_KEY, array('mode' => 'live'));
+    \PaymosWooCommerce\Config::reset_cache();
+
+    $order = new FakeOrder('100.00', 'USD', 601);
+    $order->update_meta_data('_paymos_environment', 'sandbox');
+    $order->update_meta_data('_paymos_invoice_amount', '100.00');
+    $order->update_meta_data('_paymos_invoice_currency', 'USD');
+
+    $paidEvent = array(
+        'event_id' => 'evt_om_sbx_live_1',
+        'event_type' => 'invoice.paid',
+        'data' => array(
+            'invoice_id' => 'inv_om_601',
+            'status' => 'paid',
+            'is_test' => true,
+            'order' => array('amount' => '100.00', 'currency' => 'USD'),
+        ),
+    );
+    $mapper = new OrderMapper();
+    $mapper->apply($order, $paidEvent);
+    $mapper->apply($order, $paidEvent);
+
+    assertSameValue(false, $order->paid, 'OrderMapper must NEVER complete sandbox order when active mode is live.');
+    assertSameValue(0, $order->completionCalls, 'OrderMapper must NEVER invoke payment_complete() on mismatch.');
+    assertSameValue('on-hold', $order->get_status(), 'Paid environment mismatch must put order on-hold.');
+    assertSameValue('yes', $order->get_meta('_paymos_env_mismatch'), 'Order meta must record _paymos_env_mismatch=yes.');
+    assertSameValue(1, count($order->notes), 'Repeated delivery must not duplicate environment mismatch note.');
+    assertTrueValue(strpos($order->notes[0], 'sandbox') !== false && strpos($order->notes[0], 'live') !== false, 'Mismatch note must identify both environments.');
+
+    // Missing _paymos_environment in live mode also fails closed.
+    $unbound = new FakeOrder('100.00', 'USD', 602);
+    $unbound->update_meta_data('_paymos_invoice_amount', '100.00');
+    $unbound->update_meta_data('_paymos_invoice_currency', 'USD');
+    $mapper->apply($unbound, array(
+        'event_id' => 'evt_om_unbound',
+        'event_type' => 'invoice.paid',
+        'data' => array(
+            'invoice_id' => 'inv_om_602',
+            'status' => 'paid',
+            'order' => array('amount' => '100.00', 'currency' => 'USD'),
+        ),
+    ));
+    assertSameValue(false, $unbound->paid, 'Missing environment in live mode must fail closed.');
+    assertSameValue(0, $unbound->completionCalls, 'Missing environment in live mode must never call payment_complete().');
+
+    // Non-paid cross-env event must not mutate status.
+    $pending = new FakeOrder('100.00', 'USD', 603);
+    $pending->update_meta_data('_paymos_environment', 'sandbox');
+    $mapper->apply($pending, array(
+        'event_id' => 'evt_om_np',
+        'event_type' => 'invoice.cancelled',
+        'data' => array('invoice_id' => 'inv_om_603', 'status' => 'cancelled', 'is_test' => true),
+    ));
+    assertSameValue('pending', $pending->get_status(), 'Cross-env non-paid event must not change order status.');
+    assertSameValue(array(), $pending->statusUpdates, 'Cross-env non-paid event must perform zero transitions.');
+    assertSameValue(array(), $pending->notes, 'Cross-env non-paid event must not add notes.');
+
+    // Live order while active mode is sandbox -> held on-hold without payment_complete().
+    paymos_reset_test_state();
+    paymos_set_option(\PaymosWooCommerce\Config::OPTION_KEY, array('mode' => 'sandbox'));
+    \PaymosWooCommerce\Config::reset_cache();
+
+    $liveOrder = new FakeOrder('100.00', 'USD', 604);
+    $liveOrder->update_meta_data('_paymos_environment', 'live');
+    $liveOrder->update_meta_data('_paymos_invoice_amount', '100.00');
+    $liveOrder->update_meta_data('_paymos_invoice_currency', 'USD');
+    $mapper->apply($liveOrder, array(
+        'event_id' => 'evt_om_live_sbx',
+        'event_type' => 'invoice.paid',
+        'data' => array(
+            'invoice_id' => 'inv_om_604',
+            'status' => 'paid',
+            'is_test' => false,
+            'order' => array('amount' => '100.00', 'currency' => 'USD'),
+        ),
+    ));
+    assertSameValue(false, $liveOrder->paid, 'Live order must not auto-complete while active mode is sandbox.');
+    assertSameValue('on-hold', $liveOrder->get_status(), 'Live order must be held on-hold while mode is sandbox.');
+    assertSameValue(1, count($liveOrder->notes), 'Live-in-sandbox must add one review note.');
+}

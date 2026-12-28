@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace PaymosWooCommerce;
 
 use Paymos\Plugin\AmountGuard;
+use Paymos\Plugin\EnvironmentGuard;
 use Paymos\Plugin\StatusMapper;
 use Paymos\Plugin\WordPressOrderLock;
 
@@ -146,13 +147,24 @@ final class Reconciler
                     continue;
                 }
 
-                $environment = self::orderMeta($order, '_paymos_environment');
-                if ($environment === '') {
-                    $environment = Config::mode();
+                $orderEnvironment = self::orderMeta($order, '_paymos_environment');
+                $activeMode = Config::mode();
+                $environment = $orderEnvironment !== '' ? $orderEnvironment : $activeMode;
+                $isCrossEnv = $orderEnvironment !== '' && !EnvironmentGuard::isSettlementAllowed($orderEnvironment, $activeMode);
+
+                if ($isCrossEnv) {
+                    if (self::orderMeta($order, '_paymos_env_mismatch_noted') !== ''
+                        && method_exists($order, 'get_status')
+                        && $order->get_status() === 'on-hold') {
+                        continue;
+                    }
+                    if ($invoiceId === '' && self::orderMeta($order, '_paymos_creation_intent') === 'pending') {
+                        continue;
+                    }
                 }
 
                 try {
-                    if (self::orderMeta($order, '_paymos_creation_intent') === 'pending') {
+                    if (!$isCrossEnv && self::orderMeta($order, '_paymos_creation_intent') === 'pending') {
                         CreationIntent::recover($order, $lock, self::client($environment, $clientFactory));
                         $invoiceId = self::orderMeta($order, '_paymos_invoice_id');
                     }
@@ -172,6 +184,18 @@ final class Reconciler
                     }
 
                     $event = self::eventFromInvoice($invoice, $now);
+                    if ($isCrossEnv) {
+                        Logger::info('Paymos reconcile blocked settlement due to environment mismatch.', array(
+                            'invoice_id' => $invoiceId,
+                            'order_environment' => $orderEnvironment,
+                            'active_mode' => $activeMode,
+                            'status' => $status,
+                        ));
+                        $lock->assertOwned();
+                        $mapper->apply($order, $event, true, $lock);
+                        continue;
+                    }
+
                     $beforePaid = method_exists($order, 'is_paid') ? (bool) $order->is_paid() : false;
                     $lock->assertOwned();
                     $mapper->apply($order, $event, true, $lock);
@@ -219,9 +243,10 @@ final class Reconciler
         $amount = self::field($invoice, array('order', 'amount'));
         $currency = self::field($invoice, array('order', 'currency'));
 
+        $orderEnv = self::orderMeta($order, '_paymos_environment');
         $invoiceId = self::field($invoice, array('invoice_id'));
-        $isTest = isset($invoice['is_test']) ? $invoice['is_test'] : null;
-        return in_array(self::orderMeta($order, '_paymos_environment'), array('live', 'sandbox'), true)
+        $isTest = array_key_exists('is_test', $invoice) ? $invoice['is_test'] : null;
+        return EnvironmentGuard::normalize($orderEnv) !== ''
             && self::orderMeta($order, '_paymos_invoice_id') !== ''
             && self::orderMeta($order, '_paymos_invoice_id') === $invoiceId
             && self::orderMeta($order, '_paymos_project_id') !== ''
@@ -230,7 +255,7 @@ final class Reconciler
             && self::orderMeta($order, '_paymos_external_order_id') === $externalOrderId
             && AmountGuard::amountsEqual(self::orderMeta($order, '_paymos_invoice_amount'), $amount)
             && $currency !== '' && strtoupper(self::orderMeta($order, '_paymos_invoice_currency')) === strtoupper($currency)
-            && is_bool($isTest) && $isTest === (self::orderMeta($order, '_paymos_environment') === 'sandbox');
+            && EnvironmentGuard::matchesIsTest($isTest, $orderEnv);
     }
 
     /**

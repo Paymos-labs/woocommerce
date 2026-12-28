@@ -236,3 +236,90 @@ function test_reconciler_requires_environment_snapshot_and_uses_canonical_paid_o
     assertSameValue(1, Reconciler::reconcile_orders(array($order), static function () use ($client) { return $client; }), 'Valid paid_over recovers.');
     assertSameValue('invoice.paid_over', $order->get_meta('_paymos_last_event_type'), 'Synthesized event uses canonical server contract.');
 }
+
+function test_reconciler_blocks_sandbox_order_when_mode_is_live()
+{
+    paymos_reset_test_state();
+    paymos_set_option(\PaymosWooCommerce\Config::OPTION_KEY, array('mode' => 'live'));
+    \PaymosWooCommerce\Config::reset_cache();
+
+    $order = paymos_reconcile_order('100.00', 'USD');
+    $client = paymos_reconcile_client(array(array(
+        'invoice_id' => 'inv_123',
+        'is_test' => true,
+        'project_id' => 'prj_123',
+        'status' => 'paid',
+        'order' => array('external_id' => 'wc_100', 'amount' => '100.00', 'currency' => 'USD'),
+    )), $transport);
+
+    $count = Reconciler::reconcile_orders(array($order), static function () use ($client) {
+        return $client;
+    }, 1709000000);
+
+    assertSameValue(0, $count, 'Reconciler must not count blocked cross-env order as settled.');
+    assertSameValue(false, $order->paid, 'Reconciler must NEVER complete sandbox order when mode is live.');
+    assertSameValue(0, $order->completionCalls, 'Reconciler must NEVER call payment_complete() on sandbox order in live mode.');
+    assertSameValue('on-hold', $order->get_status(), 'Paid sandbox mismatch must put order on-hold for manual review.');
+    assertSameValue('yes', $order->get_meta('_paymos_env_mismatch'), 'Order meta must record _paymos_env_mismatch=yes.');
+    assertSameValue(1, count($order->notes), 'Reconciler must add one mismatch note.');
+    assertTrueValue(strpos($order->notes[0], 'sandbox') !== false && strpos($order->notes[0], 'live') !== false, 'Mismatch note must reference sandbox and live.');
+
+    // Subsequent cron pass must skip re-polling already flagged on-hold mismatch order.
+    $client2 = paymos_reconcile_client(array(), $transport2);
+    $count2 = Reconciler::reconcile_orders(array($order), static function () use ($client2) {
+        return $client2;
+    }, 1709000600);
+    assertSameValue(0, $count2, 'Second cron run must not settle blocked order.');
+    assertSameValue(0, count($transport2->requests()), 'Already-flagged cross-env on-hold order must not be re-polled.');
+    assertSameValue(1, count($order->notes), 'Second cron run must not duplicate mismatch note.');
+}
+
+function test_reconciler_holds_live_order_when_mode_is_sandbox()
+{
+    paymos_reset_test_state();
+    paymos_set_option(\PaymosWooCommerce\Config::OPTION_KEY, array('mode' => 'sandbox'));
+    \PaymosWooCommerce\Config::reset_cache();
+
+    $order = paymos_reconcile_order('100.00', 'USD');
+    $order->update_meta_data('_paymos_environment', 'live');
+    $client = paymos_reconcile_client(array(array(
+        'invoice_id' => 'inv_123',
+        'is_test' => false,
+        'project_id' => 'prj_123',
+        'status' => 'paid',
+        'order' => array('external_id' => 'wc_100', 'amount' => '100.00', 'currency' => 'USD'),
+    )));
+
+    $count = Reconciler::reconcile_orders(array($order), static function () use ($client) {
+        return $client;
+    }, 1709000000);
+
+    assertSameValue(0, $count, 'Reconciler must not auto-complete live order while mode is sandbox.');
+    assertSameValue(false, $order->paid, 'Live order must stay unpaid while gateway is sandbox.');
+    assertSameValue('on-hold', $order->get_status(), 'Live paid mismatch must put order on-hold.');
+    assertSameValue(1, count($order->notes), 'Live-in-sandbox mismatch must record one note.');
+    assertTrueValue(strpos($order->notes[0], 'live') !== false && strpos($order->notes[0], 'sandbox') !== false, 'Mismatch note must reference live and sandbox.');
+}
+
+function test_reconciler_rejects_missing_or_non_boolean_is_test()
+{
+    foreach (array('missing' => '__omit__', 'null' => null, 'string_true' => 'true', 'int_one' => 1) as $label => $badIsTest) {
+        paymos_reset_test_state();
+        $order = paymos_reconcile_order('100.00', 'USD');
+        $payload = array(
+            'invoice_id' => 'inv_123',
+            'project_id' => 'prj_123',
+            'status' => 'paid',
+            'order' => array('external_id' => 'wc_100', 'amount' => '100.00', 'currency' => 'USD'),
+        );
+        if ($badIsTest !== '__omit__') {
+            $payload['is_test'] = $badIsTest;
+        }
+        $client = paymos_reconcile_client(array($payload));
+        $count = Reconciler::reconcile_orders(array($order), static function () use ($client) {
+            return $client;
+        }, 1709000000);
+        assertSameValue(0, $count, 'Reconciler must reject non-boolean/missing is_test (' . $label . ').');
+        assertSameValue(false, $order->paid, 'Invalid is_test (' . $label . ') must never complete order.');
+    }
+}

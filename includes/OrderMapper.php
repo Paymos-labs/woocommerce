@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace PaymosWooCommerce;
 
+use Paymos\Plugin\EnvironmentGuard;
 use Paymos\Plugin\StatusMapper;
 use Paymos\Plugin\WordPressOrderLock;
 
@@ -58,6 +59,45 @@ final class OrderMapper
         if ($action === StatusMapper::ACTION_NOTE_PAID_LATE) {
             $this->addPaidLateNote($order, $event);
             $this->save($order);
+            return;
+        }
+
+        $envMismatch = $this->environmentMismatch($order, $event);
+        if ($envMismatch !== null) {
+            if ($action === StatusMapper::ACTION_PAYMENT_COMPLETE && !$order->is_paid() && $order->get_status() !== 'refunded') {
+                $invoiceId = $this->fallbackTransactionId($event);
+                $markerKey = '_paymos_env_mismatch_noted';
+                $expectedMarker = $invoiceId . ':' . $envMismatch['attempt'] . ':' . $envMismatch['active'];
+                $existingMarker = method_exists($order, 'get_meta') ? (string) $order->get_meta($markerKey, true) : '';
+
+                $changed = false;
+                if ((string) (method_exists($order, 'get_meta') ? $order->get_meta('_paymos_env_mismatch', true) : '') !== 'yes') {
+                    $order->update_meta_data('_paymos_env_mismatch', 'yes');
+                    $changed = true;
+                }
+                if ($order->get_status() !== 'on-hold') {
+                    $this->transition($order, 'on-hold', '');
+                    $changed = true;
+                }
+                if ($existingMarker !== $expectedMarker) {
+                    $order->add_order_note(EnvironmentGuard::mismatchNote(
+                        $invoiceId,
+                        $envMismatch['attempt'],
+                        $envMismatch['active']
+                    ));
+                    $order->update_meta_data($markerKey, $expectedMarker);
+                    $changed = true;
+                }
+                if ($changed) {
+                    $this->save($order);
+                }
+            }
+
+            Logger::info('Paymos order mapper blocked mutation due to environment mismatch.', array(
+                'order_environment' => $envMismatch['attempt'],
+                'active_mode' => $envMismatch['active'],
+                'event_type' => $eventType,
+            ));
             return;
         }
 
@@ -155,6 +195,48 @@ final class OrderMapper
             $this->recordStatus($order, $event);
         }
         $this->save($order);
+    }
+
+    /**
+     * @param \WC_Order $order
+     * @param array<string, mixed> $event
+     * @return array{attempt: string, active: string}|null
+     */
+    private function environmentMismatch($order, array $event)
+    {
+        $activeEnv = EnvironmentGuard::normalize(Config::mode());
+        $orderEnv = method_exists($order, 'get_meta') ? (string) $order->get_meta('_paymos_environment', true) : '';
+
+        $hasEventIsTest = isset($event['data']) && is_array($event['data']) && array_key_exists('is_test', $event['data']);
+        $attemptEnv = $orderEnv;
+        if ($attemptEnv === '' && $hasEventIsTest) {
+            $attemptEnv = is_bool($event['data']['is_test'])
+                ? ($event['data']['is_test'] ? EnvironmentGuard::SANDBOX : EnvironmentGuard::LIVE)
+                : 'invalid';
+        }
+
+        if ($attemptEnv === '') {
+            // In live mode, fail closed on orders lacking an environment binding.
+            // In sandbox mode, keep isolated OrderMapper unit fixtures without _paymos_environment working
+            // (WebhookController and Reconciler always require a non-empty _paymos_environment).
+            if ($activeEnv !== EnvironmentGuard::SANDBOX) {
+                return array('attempt' => '', 'active' => $activeEnv);
+            }
+            return null;
+        }
+
+        if ($hasEventIsTest && !EnvironmentGuard::matchesIsTest($event['data']['is_test'], $attemptEnv)) {
+            $eventEnv = is_bool($event['data']['is_test'])
+                ? ($event['data']['is_test'] ? EnvironmentGuard::SANDBOX : EnvironmentGuard::LIVE)
+                : 'invalid';
+            return array('attempt' => $eventEnv, 'active' => $activeEnv);
+        }
+
+        if (!EnvironmentGuard::isSettlementAllowed($attemptEnv, $activeEnv)) {
+            return array('attempt' => $attemptEnv, 'active' => $activeEnv);
+        }
+
+        return null;
     }
 
     private function transition($order, $status, $note)

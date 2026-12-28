@@ -18,6 +18,7 @@ function paidLateEvent($eventId, $status = 'expired')
         'data' => array(
             'invoice_id' => 'inv_late_1',
             'status' => $status,
+            'is_test' => true,
             'paid_late_at' => 1777978800,
             'order' => array('amount' => '100.00', 'currency' => 'USD'),
         ),
@@ -27,6 +28,7 @@ function paidLateEvent($eventId, $status = 'expired')
 function finalExpiredOrder()
 {
     $order = new FakeOrder();
+    $order->update_meta_data('_paymos_environment', 'sandbox');
     $order->update_meta_data('_paymos_invoice_amount', '100.00');
     $order->update_meta_data('_paymos_invoice_currency', 'USD');
     $order->update_meta_data('_paymos_last_status', 'expired');

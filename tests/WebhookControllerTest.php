@@ -430,3 +430,283 @@ function test_webhook_controller_uses_bounded_client_and_recovers_on_redelivery_
     unset($GLOBALS['paymos_test_wc_orders']);
     $GLOBALS['paymos_test_remote_handler'] = null;
 }
+
+function test_webhook_controller_blocks_sandbox_paid_when_mode_is_live()
+{
+    paymos_reset_test_state();
+    paymos_store_credentials(array(
+        'sandbox' => array(
+            'api_key' => 'pk_test_key',
+            'api_secret' => 'sk_test_secret',
+            'project_id' => 'prj_sbx_123',
+            'webhook_secret' => 'whsec_test',
+            'base_url' => 'https://api.paymos.io',
+        ),
+        'live' => array(
+            'api_key' => 'pk_live_key',
+            'api_secret' => 'sk_live_secret',
+            'project_id' => 'prj_live_456',
+            'webhook_secret' => 'whsec_live',
+            'base_url' => 'https://api.paymos.io',
+        ),
+    ));
+    paymos_set_option(\PaymosWooCommerce\Config::OPTION_KEY, array('mode' => 'live'));
+    \PaymosWooCommerce\Config::reset_cache();
+
+    $order = new FakeOrder('100.00', 'USD', 501);
+    $order->update_meta_data('_paymos_invoice_id', 'inv_sbx_501');
+    $order->update_meta_data('_paymos_external_order_id', 'wc_501');
+    $order->update_meta_data('_paymos_environment', 'sandbox');
+    $order->update_meta_data('_paymos_project_id', 'prj_sbx_123');
+    $order->update_meta_data('_paymos_invoice_amount', '100.00');
+    $order->update_meta_data('_paymos_invoice_currency', 'USD');
+
+    $nonPaidOrder = new FakeOrder('50.00', 'USD', 502);
+    $nonPaidOrder->update_meta_data('_paymos_invoice_id', 'inv_sbx_502');
+    $nonPaidOrder->update_meta_data('_paymos_external_order_id', 'wc_502');
+    $nonPaidOrder->update_meta_data('_paymos_environment', 'sandbox');
+    $nonPaidOrder->update_meta_data('_paymos_project_id', 'prj_sbx_123');
+    $nonPaidOrder->update_meta_data('_paymos_invoice_amount', '50.00');
+    $nonPaidOrder->update_meta_data('_paymos_invoice_currency', 'USD');
+
+    $GLOBALS['paymos_test_wc_orders'] = array($order, $nonPaidOrder);
+
+    $transport = new MockTransport(array(
+        new HttpResponse(200, json_encode(array(
+            'invoice_id' => 'inv_sbx_501',
+            'is_test' => true,
+            'project_id' => 'prj_sbx_123',
+            'status' => 'paid',
+            'order' => array('external_id' => 'wc_501', 'amount' => '100.00', 'currency' => 'USD'),
+        )), array()),
+        new HttpResponse(200, json_encode(array(
+            'invoice_id' => 'inv_sbx_501',
+            'is_test' => true,
+            'project_id' => 'prj_sbx_123',
+            'status' => 'paid_over',
+            'order' => array('external_id' => 'wc_501', 'amount' => '100.00', 'currency' => 'USD'),
+        )), array()),
+        new HttpResponse(200, json_encode(array(
+            'invoice_id' => 'inv_sbx_502',
+            'is_test' => true,
+            'project_id' => 'prj_sbx_123',
+            'status' => 'expired',
+            'order' => array('external_id' => 'wc_502', 'amount' => '50.00', 'currency' => 'USD'),
+        )), array()),
+    ));
+    $client = new Client(new ClientConfig('pk_test_key', 'sk_test_secret', 'https://api.paymos.test'), $transport);
+    paymos_set_webhook_client_factory(static function () use ($client) { return $client; });
+
+    $ts = time();
+    $body1 = json_encode(array(
+        'event_id' => 'evt_wc_sbx_in_live_1',
+        'event_type' => 'invoice.paid',
+        'version' => 1,
+        'occurred_at' => $ts,
+        'data' => array(
+            'invoice_id' => 'inv_sbx_501',
+            'is_test' => true,
+            'project_id' => 'prj_sbx_123',
+            'status' => 'paid',
+            'order' => array('external_id' => 'wc_501', 'amount' => '100.00', 'currency' => 'USD'),
+        ),
+    ));
+
+    $res1 = WebhookController::handle(new FakeRestRequest($body1, array(
+        'x-webhook-signature' => paymos_signed_header('whsec_test', $body1, $ts),
+    )));
+
+    assertSameValue(200, $res1->get_status(), 'Sandbox-in-live mismatch must return non-5xx HTTP 200.');
+    assertSameValue(true, $res1->get_data()['environment_mismatch'] ?? false, 'Response must report environment_mismatch=true.');
+    assertSameValue(false, $order->paid, 'Sandbox webhook in live mode must NEVER complete Woo order.');
+    assertSameValue(0, $order->completionCalls, 'Sandbox webhook in live mode must NEVER invoke payment_complete().');
+    assertSameValue('on-hold', $order->get_status(), 'Sandbox paid mismatch must put order on-hold.');
+    assertSameValue('yes', $order->get_meta('_paymos_env_mismatch'), 'Order meta must flag _paymos_env_mismatch=yes.');
+    assertSameValue(1, count($order->notes), 'Exactly one mismatch note must be added.');
+    assertTrueValue(strpos($order->notes[0], 'sandbox') !== false && strpos($order->notes[0], 'live') !== false, 'Mismatch note must identify sandbox and live.');
+
+    // Distinct redelivery (paid_over) must not duplicate note or complete order.
+    $body2 = json_encode(array(
+        'event_id' => 'evt_wc_sbx_in_live_2',
+        'event_type' => 'invoice.paid_over',
+        'version' => 1,
+        'occurred_at' => $ts,
+        'data' => array(
+            'invoice_id' => 'inv_sbx_501',
+            'is_test' => true,
+            'project_id' => 'prj_sbx_123',
+            'status' => 'paid_over',
+            'order' => array('external_id' => 'wc_501', 'amount' => '100.00', 'currency' => 'USD'),
+        ),
+    ));
+    $res2 = WebhookController::handle(new FakeRestRequest($body2, array(
+        'x-webhook-signature' => paymos_signed_header('whsec_test', $body2, $ts),
+    )));
+    assertSameValue(200, $res2->get_status(), 'Second cross-env event must return 200.');
+    assertSameValue(0, $order->completionCalls, 'Second cross-env event must never call payment_complete().');
+    assertSameValue(1, count($order->notes), 'Mismatch note must remain idempotent.');
+
+    // Non-paid sandbox event (expired) in live mode must NOT mutate order status.
+    $body3 = json_encode(array(
+        'event_id' => 'evt_wc_sbx_in_live_exp',
+        'event_type' => 'invoice.expired',
+        'version' => 1,
+        'occurred_at' => $ts,
+        'data' => array(
+            'invoice_id' => 'inv_sbx_502',
+            'is_test' => true,
+            'project_id' => 'prj_sbx_123',
+            'status' => 'expired',
+            'order' => array('external_id' => 'wc_502', 'amount' => '50.00', 'currency' => 'USD'),
+        ),
+    ));
+    $res3 = WebhookController::handle(new FakeRestRequest($body3, array(
+        'x-webhook-signature' => paymos_signed_header('whsec_test', $body3, $ts),
+    )));
+    assertSameValue(200, $res3->get_status(), 'Cross-env non-paid event must return 200.');
+    assertSameValue('pending', $nonPaidOrder->get_status(), 'Cross-env expired event must not cancel order.');
+    assertSameValue(array(), $nonPaidOrder->statusUpdates, 'Cross-env expired event must make zero status updates.');
+
+    paymos_set_webhook_client_factory(null);
+    unset($GLOBALS['paymos_test_wc_orders']);
+}
+
+function test_webhook_controller_holds_live_paid_when_mode_is_sandbox()
+{
+    paymos_reset_test_state();
+    paymos_store_credentials(array(
+        'sandbox' => array(
+            'api_key' => 'pk_test_key',
+            'api_secret' => 'sk_test_secret',
+            'project_id' => 'prj_sbx_123',
+            'webhook_secret' => 'whsec_test',
+            'base_url' => 'https://api.paymos.io',
+        ),
+        'live' => array(
+            'api_key' => 'pk_live_key',
+            'api_secret' => 'sk_live_secret',
+            'project_id' => 'prj_live_456',
+            'webhook_secret' => 'whsec_live',
+            'base_url' => 'https://api.paymos.io',
+        ),
+    ));
+    paymos_set_option(\PaymosWooCommerce\Config::OPTION_KEY, array('mode' => 'sandbox'));
+    \PaymosWooCommerce\Config::reset_cache();
+
+    $order = new FakeOrder('100.00', 'USD', 503);
+    $order->update_meta_data('_paymos_invoice_id', 'inv_live_503');
+    $order->update_meta_data('_paymos_external_order_id', 'wc_503');
+    $order->update_meta_data('_paymos_environment', 'live');
+    $order->update_meta_data('_paymos_project_id', 'prj_live_456');
+    $order->update_meta_data('_paymos_invoice_amount', '100.00');
+    $order->update_meta_data('_paymos_invoice_currency', 'USD');
+    $GLOBALS['paymos_test_wc_orders'] = array($order);
+
+    $transport = new MockTransport(array(
+        new HttpResponse(200, json_encode(array(
+            'invoice_id' => 'inv_live_503',
+            'is_test' => false,
+            'project_id' => 'prj_live_456',
+            'status' => 'paid',
+            'order' => array('external_id' => 'wc_503', 'amount' => '100.00', 'currency' => 'USD'),
+        )), array()),
+    ));
+    $client = new Client(new ClientConfig('pk_live_key', 'sk_live_secret', 'https://api.paymos.test'), $transport);
+    paymos_set_webhook_client_factory(static function () use ($client) { return $client; });
+
+    $ts = time();
+    $body = json_encode(array(
+        'event_id' => 'evt_wc_live_in_sbx_1',
+        'event_type' => 'invoice.paid',
+        'version' => 1,
+        'occurred_at' => $ts,
+        'data' => array(
+            'invoice_id' => 'inv_live_503',
+            'is_test' => false,
+            'project_id' => 'prj_live_456',
+            'status' => 'paid',
+            'order' => array('external_id' => 'wc_503', 'amount' => '100.00', 'currency' => 'USD'),
+        ),
+    ));
+
+    $res = WebhookController::handle(new FakeRestRequest($body, array(
+        'x-webhook-signature' => paymos_signed_header('whsec_live', $body, $ts),
+    )));
+
+    assertSameValue(200, $res->get_status(), 'Live-in-sandbox mismatch must return HTTP 200.');
+    assertSameValue(true, $res->get_data()['environment_mismatch'] ?? false, 'Response must report environment_mismatch=true.');
+    assertSameValue(false, $order->paid, 'Live paid webhook while mode is sandbox must not auto-complete.');
+    assertSameValue(0, $order->completionCalls, 'Live-in-sandbox must not call payment_complete().');
+    assertSameValue('on-hold', $order->get_status(), 'Live-in-sandbox paid order must be held on-hold.');
+    assertSameValue(1, count($order->notes), 'Live-in-sandbox must add one review note.');
+    assertTrueValue(strpos($order->notes[0], 'live') !== false && strpos($order->notes[0], 'sandbox') !== false, 'Note must mention live and sandbox.');
+
+    paymos_set_webhook_client_factory(null);
+    unset($GLOBALS['paymos_test_wc_orders']);
+}
+
+function test_webhook_controller_rejects_missing_null_or_non_boolean_is_test()
+{
+    $cases = array(
+        'omitted' => '__omit__',
+        'null' => null,
+        'string_true' => 'true',
+        'int_one' => 1,
+        'wrong_bool' => false,
+    );
+
+    foreach ($cases as $label => $isTestValue) {
+        paymos_reset_test_state();
+        paymos_store_credentials(array(
+            'sandbox' => array(
+                'api_key' => 'pk_test_key',
+                'api_secret' => 'sk_test_secret',
+                'project_id' => 'prj_123',
+                'webhook_secret' => 'whsec_test',
+                'base_url' => 'https://api.paymos.io',
+            ),
+        ));
+
+        $order = new FakeOrder('100.00', 'USD', 504);
+        $order->update_meta_data('_paymos_invoice_id', 'inv_504');
+        $order->update_meta_data('_paymos_external_order_id', 'wc_504');
+        $order->update_meta_data('_paymos_environment', 'sandbox');
+        $order->update_meta_data('_paymos_project_id', 'prj_123');
+        $order->update_meta_data('_paymos_invoice_amount', '100.00');
+        $order->update_meta_data('_paymos_invoice_currency', 'USD');
+        $GLOBALS['paymos_test_wc_orders'] = array($order);
+
+        $transport = new MockTransport(array());
+        $client = new Client(new ClientConfig('pk_test_key', 'sk_test_secret', 'https://api.paymos.test'), $transport);
+        paymos_set_webhook_client_factory(static function () use ($client) { return $client; });
+
+        $data = array(
+            'invoice_id' => 'inv_504',
+            'project_id' => 'prj_123',
+            'status' => 'paid',
+            'order' => array('external_id' => 'wc_504', 'amount' => '100.00', 'currency' => 'USD'),
+        );
+        if ($isTestValue !== '__omit__') {
+            $data['is_test'] = $isTestValue;
+        }
+        $ts = time();
+        $body = json_encode(array(
+            'event_id' => 'evt_wc_bad_istest_' . $label,
+            'event_type' => 'invoice.paid',
+            'version' => 1,
+            'occurred_at' => $ts,
+            'data' => $data,
+        ));
+
+        $res = WebhookController::handle(new FakeRestRequest($body, array(
+            'x-webhook-signature' => paymos_signed_header('whsec_test', $body, $ts),
+        )));
+
+        assertSameValue(400, $res->get_status(), 'Webhook with invalid is_test (' . $label . ') must be rejected with 400.');
+        assertSameValue(false, $order->paid, 'Invalid is_test (' . $label . ') must never complete order.');
+        assertSameValue(0, count($transport->requests()), 'Invalid is_test (' . $label . ') must make zero API calls.');
+    }
+
+    paymos_set_webhook_client_factory(null);
+    unset($GLOBALS['paymos_test_wc_orders']);
+}

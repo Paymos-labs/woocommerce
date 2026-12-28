@@ -9,6 +9,7 @@ use Paymos\Exception\EventInProgressException;
 use Paymos\Exception\SignatureMismatchException;
 use Paymos\Exception\TimestampSkewException;
 use Paymos\Http\RequestDeadline;
+use Paymos\Plugin\EnvironmentGuard;
 use Paymos\Plugin\InvoiceReverseVerifier;
 use Paymos\Plugin\StatusMapper;
 use Paymos\Plugin\WordPressOrderLock;
@@ -69,8 +70,11 @@ final class WebhookController
             }
 
             self::assertPayloadEnvironment($eventObject, $environment);
-            self::applyEvent($eventObject, $environment);
+            $outcome = self::applyEvent($eventObject, $environment);
             $eventStore->commit();
+            if ($outcome === 'environment_mismatch') {
+                return new \WP_REST_Response(array('ok' => true, 'environment_mismatch' => true), 200);
+            }
         } catch (DuplicateEventException $e) {
             Logger::info('Paymos duplicate webhook ignored.');
             return new \WP_REST_Response(array('ok' => true, 'duplicate' => true), 200);
@@ -139,7 +143,7 @@ final class WebhookController
                 }
                 $lock->assertOwned();
                 (new OrderMapper())->apply($order, $event, false, $lock);
-                return;
+                return 'ok';
             }
             $storedExternalOrderId = method_exists($order, 'get_meta')
                 ? (string) $order->get_meta('_paymos_external_order_id', true)
@@ -151,15 +155,32 @@ final class WebhookController
             $recovered = self::assertOrderMatchesEvent($order, $event, $environment, $lock, $deadline);
             self::reverseVerifyTerminalEvent($eventObject, $order, $environment, $recovered, $deadline);
 
+            $activeMode = Config::mode();
+            $orderEnvironment = self::orderMeta($order, '_paymos_environment');
+            $isMismatch = !EnvironmentGuard::isSettlementAllowed($orderEnvironment, $activeMode)
+                || !EnvironmentGuard::isSettlementAllowed($environment, $activeMode);
+
             $mapper = new OrderMapper();
             $lock->assertOwned();
             $mapper->apply($order, $event, false, $lock);
+
+            if ($isMismatch && StatusMapper::invoiceAction($eventObject->type(), $eventObject->status()) !== StatusMapper::ACTION_NOTE_PAID_LATE) {
+                Logger::info('Paymos webhook blocked due to environment mismatch.', array(
+                    'external_order_id' => $externalOrderId,
+                    'order_environment' => $orderEnvironment,
+                    'webhook_environment' => (string) $environment,
+                    'active_mode' => $activeMode,
+                    'event_type' => isset($event['event_type']) && is_scalar($event['event_type']) ? (string) $event['event_type'] : '',
+                ));
+                return 'environment_mismatch';
+            }
 
             Logger::info('Paymos webhook applied to Woo order.', array(
                 'external_order_id' => $externalOrderId,
                 'environment' => (string) $environment,
                 'event_type' => isset($event['event_type']) && is_scalar($event['event_type']) ? (string) $event['event_type'] : '',
             ));
+            return 'ok';
         } finally {
             $lock->release();
         }
@@ -176,17 +197,13 @@ final class WebhookController
 
     private static function assertPayloadEnvironment(WebhookEvent $event, $environment)
     {
-        $isTest = $event->isTest();
-        if ($isTest === null) {
-            return;
-        }
+        $payload = $event->toArray();
+        $rawIsTest = isset($payload['data']) && is_array($payload['data']) && array_key_exists('is_test', $payload['data'])
+            ? $payload['data']['is_test']
+            : null;
 
-        if ($environment === 'sandbox' && $isTest !== true) {
-            throw new \RuntimeException('Sandbox webhook payload is not marked as test.');
-        }
-
-        if ($environment === 'live' && $isTest !== false) {
-            throw new \RuntimeException('Live webhook payload is marked as test.');
+        if (!EnvironmentGuard::matchesIsTest($rawIsTest, $environment)) {
+            throw new \RuntimeException('Paymos webhook payload is_test does not strictly match environment.');
         }
     }
 
@@ -210,7 +227,8 @@ final class WebhookController
             throw new \RuntimeException('Paymos webhook project does not match Woo order project.');
         }
         $recovered = false;
-        if ((string) $order->get_meta('_paymos_creation_intent', true) === 'pending') {
+        if ((string) $order->get_meta('_paymos_creation_intent', true) === 'pending'
+            && EnvironmentGuard::isSettlementAllowed($orderEnvironment, Config::mode())) {
             // Independent exact POST learns the ID; the callback ID is never adopted.
             CreationIntent::recover($order, $lock, self::client($environment, $deadline));
             $recovered = true;

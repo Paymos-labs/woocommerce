@@ -8,6 +8,13 @@ The public release history also lives at [paymos.io/changelog](https://paymos.io
 
 ## [Unreleased]
 
+## [1.10.9] - 2026-12-29
+
+- fix(plugins): bump Woo 11.4 / GF WP 7.2 compatibility, wire LearnPress 20/20 tests and CI, fix a2a homepage
+
+### Changed
+- Declared WooCommerce 11.4 compatibility (`WC tested up to: 11.4`) alongside WordPress 7.2.
+
 ## [1.10.8] - 2026-12-28
 
 - security(plugins): enforce active-environment isolation and strict boolean is_test across 26 packages

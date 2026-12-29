@@ -3,7 +3,7 @@
  * Plugin Name: Paymos for WooCommerce
  * Plugin URI: https://paymos.io/docs/cms-woocommerce
  * Description: Accept stablecoin payments in WooCommerce through Paymos.
- * Version: 1.10.8
+ * Version: 1.10.9
  * Author: Paymos
  * Author URI: https://paymos.io
  * License: GPL-2.0-or-later
@@ -13,14 +13,14 @@
  * Requires PHP: 7.4
  * Requires Plugins: woocommerce
  * WC requires at least: 8.0
- * WC tested up to: 11.3
+ * WC tested up to: 11.4
  */
 
 defined('ABSPATH') || exit;
 
 define('PAYMOS_WC_PLUGIN_FILE', __FILE__);
 define('PAYMOS_WC_PLUGIN_DIR', plugin_dir_path(__FILE__));
-define('PAYMOS_WC_PLUGIN_VERSION', '1.10.8');
+define('PAYMOS_WC_PLUGIN_VERSION', '1.10.9');
 
 require_once PAYMOS_WC_PLUGIN_DIR . 'includes/Autoloader.php';
 

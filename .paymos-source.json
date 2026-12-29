@@ -1,6 +1,6 @@
 {
   "source_repository": "Paymos-labs/paymos",
   "source_path": "plugins/woocommerce-paymos",
-  "source_commit": "866a55abd06a68095c8242e8214309d126ac697f",
-  "version": "1.10.8"
+  "source_commit": "135e52da3eae9d0e1f0858ba0897848d29d679d7",
+  "version": "1.10.9"
 }

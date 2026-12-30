@@ -141,6 +141,20 @@ final class WebhookController
                     || !(new InvoiceReverseVerifier(self::client($environment, $deadline)))->verify($eventObject, $binding)->isVerified()) {
                     throw new \RuntimeException('Paymos historical invoice verification failed.');
                 }
+                $activeMode = Config::mode();
+                $orderEnvironment = self::orderMeta($order, '_paymos_environment');
+                if (!EnvironmentGuard::isSettlementAllowed((string) ($binding['environment'] ?? ''), $activeMode)
+                    || !EnvironmentGuard::isSettlementAllowed($environment, $activeMode)
+                    || ($orderEnvironment !== '' && !EnvironmentGuard::isSettlementAllowed($orderEnvironment, $activeMode))) {
+                    Logger::info('Paymos historical paid_late webhook blocked due to environment mismatch.', array(
+                        'external_order_id' => $externalOrderId,
+                        'binding_environment' => (string) ($binding['environment'] ?? ''),
+                        'order_environment' => $orderEnvironment,
+                        'webhook_environment' => (string) $environment,
+                        'active_mode' => $activeMode,
+                    ));
+                    return 'environment_mismatch';
+                }
                 $lock->assertOwned();
                 (new OrderMapper())->apply($order, $event, false, $lock);
                 return 'ok';
@@ -164,7 +178,7 @@ final class WebhookController
             $lock->assertOwned();
             $mapper->apply($order, $event, false, $lock);
 
-            if ($isMismatch && StatusMapper::invoiceAction($eventObject->type(), $eventObject->status()) !== StatusMapper::ACTION_NOTE_PAID_LATE) {
+            if ($isMismatch) {
                 Logger::info('Paymos webhook blocked due to environment mismatch.', array(
                     'external_order_id' => $externalOrderId,
                     'order_environment' => $orderEnvironment,

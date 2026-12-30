@@ -52,19 +52,12 @@ final class OrderMapper
             : null;
 
         $action = StatusMapper::invoiceAction($eventType, $status);
-        // invoice-late-payment: money crossed the invoice's total AFTER it had closed. The order keeps
-        // its terminal decision — one native note, idempotent per invoice, decided BEFORE the
-        // final-status guard below (a late event by definition arrives after a terminal status; the
-        // redelivery guard must not eat it). No status, stock or payment action anywhere here.
-        if ($action === StatusMapper::ACTION_NOTE_PAID_LATE) {
-            $this->addPaidLateNote($order, $event);
-            $this->save($order);
-            return;
-        }
 
         $envMismatch = $this->environmentMismatch($order, $event);
         if ($envMismatch !== null) {
-            if ($action === StatusMapper::ACTION_PAYMENT_COMPLETE && !$order->is_paid() && $order->get_status() !== 'refunded') {
+            if ($action === StatusMapper::ACTION_PAYMENT_COMPLETE
+                && !$order->is_paid()
+                && !in_array($order->get_status(), array('refunded', 'trash'), true)) {
                 $invoiceId = $this->fallbackTransactionId($event);
                 $markerKey = '_paymos_env_mismatch_noted';
                 $expectedMarker = $invoiceId . ':' . $envMismatch['attempt'] . ':' . $envMismatch['active'];
@@ -101,7 +94,38 @@ final class OrderMapper
             return;
         }
 
+        // invoice-late-payment: money crossed the invoice's total AFTER it had closed. The order keeps
+        // its terminal decision — one native note, idempotent per invoice, decided BEFORE the
+        // final-status guard below (a late event by definition arrives after a terminal status; the
+        // redelivery guard must not eat it). No status, stock or payment action anywhere here.
+        if ($action === StatusMapper::ACTION_NOTE_PAID_LATE) {
+            $this->addPaidLateNote($order, $event);
+            $this->save($order);
+            return;
+        }
+
         if ($order->get_status() === 'refunded') {
+            return;
+        }
+        if ($order->get_status() === 'trash') {
+            if ($action === StatusMapper::ACTION_PAYMENT_COMPLETE && !$order->is_paid()) {
+                $invoiceId = $this->fallbackTransactionId($event);
+                $markerKey = '_paymos_trash_paid_noted';
+                $expectedMarker = $invoiceId !== '' ? $invoiceId : '1';
+                $existingMarker = method_exists($order, 'get_meta') ? (string) $order->get_meta($markerKey, true) : '';
+                if ($existingMarker !== $expectedMarker) {
+                    $order->add_order_note(sprintf(
+                        /* translators: %s: Paymos invoice identifier */
+                        __('Paymos payment completed for trashed order (invoice %s). Order was left in trash for manual review.', 'paymos-for-woocommerce'),
+                        $invoiceId !== '' ? $invoiceId : 'unknown'
+                    ));
+                    $order->update_meta_data($markerKey, $expectedMarker);
+                    $this->save($order);
+                }
+            }
+            Logger::info('Paymos order mapper skipped mutation for trashed order.', array(
+                'event_type' => $eventType,
+            ));
             return;
         }
         if ($order->is_paid()) {
@@ -156,11 +180,25 @@ final class OrderMapper
                     return;
                 }
                 if (!OrderAmountGuard::isSafeToComplete($order, $event)) {
-                    $order->update_meta_data('_paymos_amount_mismatch', 'yes');
-                    $this->transition($order, 'on-hold', __('Paymos payment amount needs manual review.', 'paymos-for-woocommerce'));
-                    $order->add_order_note(OrderAmountGuard::mismatchNote($order, $event));
+                    $invoiceId = $this->fallbackTransactionId($event);
+                    $currentTotal = method_exists($order, 'get_total') ? (string) $order->get_total() : '';
+                    $currentCurrency = method_exists($order, 'get_currency') ? (string) $order->get_currency() : '';
+                    $markerKey = '_paymos_amount_mismatch_noted';
+                    $expectedMarker = $invoiceId . ':' . $currentTotal . ':' . $currentCurrency;
+                    $existingMarker = method_exists($order, 'get_meta') ? (string) $order->get_meta($markerKey, true) : '';
+
+                    if ((string) (method_exists($order, 'get_meta') ? $order->get_meta('_paymos_amount_mismatch', true) : '') !== 'yes') {
+                        $order->update_meta_data('_paymos_amount_mismatch', 'yes');
+                    }
+                    if ($order->get_status() !== 'on-hold') {
+                        $this->transition($order, 'on-hold', __('Paymos payment amount needs manual review.', 'paymos-for-woocommerce'));
+                    }
+                    if ($existingMarker !== $expectedMarker) {
+                        $order->add_order_note(OrderAmountGuard::mismatchNote($order, $event));
+                        $order->update_meta_data($markerKey, $expectedMarker);
+                    }
                     $this->save($order);
-                    break;
+                    return;
                 }
 
                 $order->update_meta_data('_paymos_amount_mismatch', 'no');

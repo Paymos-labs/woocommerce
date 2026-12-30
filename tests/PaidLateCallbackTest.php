@@ -188,3 +188,34 @@ function test_r31_woo_current_pending_paid_late_rejects_other_recovered_invoice(
     assertSameValue('inv_independent_other', $order->get_meta('_paymos_invoice_id'), 'Only independent POST binding is retained.');
     assertSameValue(array(), $order->notes, 'Rejected current late event adds no note.');
 }
+
+function test_b910_woo_cross_env_paid_late_and_historical_paid_late_do_not_add_notes_in_live_mode()
+{
+    // Direct OrderMapper cross-env invoice.paid_late while active mode is live -> blocked, zero notes.
+    paymos_reset_test_state();
+    paymos_set_option(\PaymosWooCommerce\Config::OPTION_KEY, array('mode' => 'live'));
+    \PaymosWooCommerce\Config::reset_cache();
+
+    $order = finalExpiredOrder();
+    (new OrderMapper())->apply($order, paidLateEvent('evt_b910_direct_late'));
+    assertSameValue(array(), $order->notes, 'B9-10: Cross-env paid_late must not add any note to the order.');
+    assertSameValue('', $order->get_meta('_paymos_paid_late_note:inv_late_1'), 'B9-10: Cross-env paid_late must not write paid_late marker.');
+    assertSameValue(array(), $order->statusUpdates, 'B9-10: Cross-env paid_late must not touch order status.');
+
+    // Historical sandbox invoice.paid_late after renewal to live while active mode is live -> 200 environment_mismatch, zero notes.
+    paymos_reset_test_state();
+    $renewed = r31_woo_renewed_order();
+    $renewed->update_meta_data('_paymos_environment', 'live');
+    paymos_set_option(\PaymosWooCommerce\Config::OPTION_KEY, array('mode' => 'live'));
+    \PaymosWooCommerce\Config::reset_cache();
+
+    $event = r31_woo_historical_event('evt_b910_hist_sbx_in_live');
+    $res = r31_woo_deliver_historical($event, $event['data']);
+    assertSameValue(200, $res->get_status(), 'B9-10: Historical cross-env paid_late must return non-5xx HTTP 200.');
+    assertSameValue(true, $res->get_data()['environment_mismatch'] ?? false, 'B9-10: Response must signal environment_mismatch.');
+    assertSameValue(array(), $renewed->notes, 'B9-10: Historical sandbox paid_late must NOT add notes to a LIVE order.');
+    assertSameValue('', $renewed->get_meta('_paymos_paid_late_note:inv_old'), 'B9-10: Historical sandbox paid_late must NOT persist marker on LIVE order.');
+
+    paymos_set_webhook_client_factory(null);
+    paymos_reset_test_state();
+}

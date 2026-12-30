@@ -1654,6 +1654,203 @@ function refund_test_create_intent_suppresses_and_restores_wpdb_errors()
     assertSameValue(false, $GLOBALS['wpdb']->suppressErrors, 'wpdb error suppression must be restored in finally after failure.');
 }
 
+function refund_test_foreign_refund_webhook_returns_200_ignored_commits_dedup_and_makes_zero_api_calls()
+{
+    $adapter = refund_setup($api, $store);
+    paymos_store_credentials(array(
+        'sandbox' => array('api_key' => 'pk_test_key', 'api_secret' => 'sk_test_secret',
+            'project_id' => 'prj_123', 'webhook_secret' => 'whsec_test', 'base_url' => 'https://api.paymos.io'),
+        'live' => array('api_key' => 'pk_live_key', 'api_secret' => 'sk_live_secret',
+            'project_id' => 'prj_live_123', 'webhook_secret' => 'whsec_live', 'base_url' => 'https://api.paymos.io'),
+    ));
+
+    // 1. Foreign invoice_id on shared project -> HTTP 200 ignored, 0 API calls, dedup committed
+    $foreignWire = refund_external_wire(array(
+        'withdrawal_id' => 'wd_foreign_999',
+        'invoice_id' => 'inv_foreign_999',
+        'external_order_id' => 'foreign-store-refund-999',
+        'mode' => 'full',
+        'is_test' => true,
+    ));
+    $foreignEvent = array(
+        'event_id' => 'evt_foreign_refund_wc_1',
+        'event_type' => 'withdrawal.completed',
+        'version' => 1,
+        'occurred_at' => time(),
+        'data' => $foreignWire,
+    );
+    $request = new RefundCallbackRequestFixture($foreignEvent, 'whsec_test');
+    $first = $adapter->handleCallback($request);
+    assertSameValue(200, $first->get_status(), 'R8-A4-02: foreign refund webhook must return HTTP 200.');
+    assertSameValue(array('ok' => true, 'ignored' => true), $first->get_data(), 'R8-A4-02: foreign refund webhook must report ignored=true.');
+    assertSameValue(array(), $api->requests, 'R8-A4-02: foreign refund webhook must make 0 API calls.');
+    assertSameValue(array(), $GLOBALS['wpdb']->intents, 'R8-A4-02: foreign refund must not create refund intents.');
+    assertSameValue(array(), $GLOBALS['refund_comments'], 'R8-A4-02: foreign refund must not write order notes.');
+    assertSameValue('', wc_get_order(100)->get_meta('_paymos_external_refunds', true), 'R8-A4-02: foreign refund must not mutate local order external refund meta.');
+
+    // Redelivery of the same foreign event_id proves deduplication was committed
+    $second = $adapter->handleCallback($request);
+    assertSameValue(200, $second->get_status(), 'R8-A4-02: duplicate foreign refund returns HTTP 200.');
+    assertSameValue(array('ok' => true, 'duplicate' => true), $second->get_data(), 'R8-A4-02: committed foreign refund event deduplicates on replay.');
+    assertSameValue(array(), $api->requests, 'R8-A4-02: replay must also make 0 API calls.');
+
+    // 2. Same invoice_id as local sandbox order, but arriving on live environment -> ignored (no local live order)
+    $liveCrossEvent = array(
+        'event_id' => 'evt_foreign_refund_wc_live_env',
+        'event_type' => 'withdrawal.completed',
+        'version' => 1,
+        'occurred_at' => time(),
+        'data' => refund_external_wire(array(
+            'withdrawal_id' => 'wd_live_foreign_123',
+            'invoice_id' => 'inv_123',
+            'project_id' => 'prj_live_123',
+            'external_order_id' => 'other-live-store-key',
+            'is_test' => false,
+        )),
+    );
+    $liveRes = $adapter->handleCallback(new RefundCallbackRequestFixture($liveCrossEvent, 'whsec_live'));
+    assertSameValue(200, $liveRes->get_status(), 'R8-A4-02: live refund with no matching local live order must return HTTP 200 ignored.');
+    assertSameValue(array('ok' => true, 'ignored' => true), $liveRes->get_data(), 'R8-A4-02: cross-env non-local order must report ignored=true.');
+    assertSameValue(array(), $api->requests, 'R8-A4-02: non-local live refund must make 0 API calls.');
+
+    // 3. Malformed / spoofed is_test mismatch (is_test=false signed with sandbox secret) still fails closed with HTTP 409 and 0 API calls
+    $badIsTestEvent = array(
+        'event_id' => 'evt_foreign_refund_wc_bad_istest',
+        'event_type' => 'withdrawal.completed',
+        'version' => 1,
+        'occurred_at' => time(),
+        'data' => refund_external_wire(array(
+            'withdrawal_id' => 'wd_bad_istest',
+            'invoice_id' => 'inv_foreign_999',
+            'external_order_id' => 'bad-istest-key',
+            'is_test' => false,
+        )),
+    );
+    $badRes = $adapter->handleCallback(new RefundCallbackRequestFixture($badIsTestEvent, 'whsec_test'));
+    assertSameValue(409, $badRes->get_status(), 'R8-A4-02: mismatched is_test must fail closed with HTTP 409.');
+    assertSameValue(array(), $api->requests, 'R8-A4-02: mismatched is_test must make 0 API calls.');
+}
+
+function refund_test_r9_a5_01_local_order_lookup_honors_both_hpos_and_legacy_cpt_backends()
+{
+    foreach (array('hpos', 'cpt') as $backend) {
+        $GLOBALS['paymos_cursor_backend'] = $backend;
+        try {
+            assertSameValue(
+                $backend === 'hpos',
+                \Automattic\WooCommerce\Utilities\OrderUtil::custom_orders_table_usage_is_enabled(),
+                'OrderUtil stub must reflect active backend: ' . $backend
+            );
+
+            $adapter = refund_setup($api, $store);
+            paymos_store_credentials(array(
+                'sandbox' => array('api_key' => 'pk_test_key', 'api_secret' => 'sk_test_secret',
+                    'project_id' => 'prj_123', 'webhook_secret' => 'whsec_test', 'base_url' => 'https://api.paymos.io'),
+                'live' => array('api_key' => 'pk_live_key', 'api_secret' => 'sk_live_secret',
+                    'project_id' => 'prj_live_123', 'webhook_secret' => 'whsec_live', 'base_url' => 'https://api.paymos.io'),
+            ));
+
+            if ($backend === 'cpt') {
+                // Verify the test oracle itself faithfully reproduces WC_Order_Data_Store_CPT dropping raw meta_query.
+                $rawCpt = wc_get_orders(array(
+                    'limit' => 1,
+                    'return' => 'ids',
+                    'meta_query' => array(
+                        array('key' => '_paymos_invoice_id', 'value' => 'inv_definitely_foreign', 'compare' => '='),
+                    ),
+                ));
+                assertSameValue(array(100), $rawCpt, 'R9-A5-01 oracle: Legacy CPT stub must drop raw top-level meta_query.');
+            }
+
+            // 1. Foreign invoice_id on shared project -> HTTP 200 ignored, 0 API calls, dedup committed
+            $GLOBALS['paymos_wc_get_orders_calls'] = array();
+            $filtersBefore = count($GLOBALS['paymos_filters']['woocommerce_order_data_store_cpt_get_orders_query'] ?? array());
+            $foreignEvent = array(
+                'event_id' => 'evt_r9a501_foreign_' . $backend,
+                'event_type' => 'withdrawal.completed',
+                'version' => 1,
+                'occurred_at' => time(),
+                'data' => refund_external_wire(array(
+                    'withdrawal_id' => 'wd_r9a501_foreign_' . $backend,
+                    'invoice_id' => 'inv_foreign_r9a501',
+                    'external_order_id' => 'other-store-' . $backend,
+                    'mode' => 'full',
+                    'is_test' => true,
+                )),
+            );
+            $foreignReq = new RefundCallbackRequestFixture($foreignEvent, 'whsec_test');
+            $res = $adapter->handleCallback($foreignReq);
+            assertSameValue(200, $res->get_status(), 'R9-A5-01 (' . $backend . '): foreign refund must return HTTP 200.');
+            assertSameValue(array('ok' => true, 'ignored' => true), $res->get_data(), 'R9-A5-01 (' . $backend . '): foreign refund must be ignored.');
+            assertSameValue(array(), $api->requests, 'R9-A5-01 (' . $backend . '): foreign refund must make 0 API calls.');
+            assertSameValue(
+                $filtersBefore,
+                count($GLOBALS['paymos_filters']['woocommerce_order_data_store_cpt_get_orders_query'] ?? array()),
+                'R9-A5-01 (' . $backend . '): temporary CPT filter must be removed in finally.'
+            );
+            assertTrueValue(count($GLOBALS['paymos_wc_get_orders_calls']) === 1, 'R9-A5-01 (' . $backend . '): single wc_get_orders lookup.');
+            $lastCall = $GLOBALS['paymos_wc_get_orders_calls'][0];
+            if ($backend === 'cpt') {
+                assertSameValue(false, array_key_exists('meta_query', $lastCall), 'R9-A5-01 (cpt): must NOT pass raw meta_query to wc_get_orders.');
+                assertSameValue('inv_foreign_r9a501', $lastCall['paymos_lookup_invoice_id'] ?? null, 'R9-A5-01 (cpt): must pass paymos_lookup_invoice_id query var.');
+                assertSameValue('sandbox', $lastCall['paymos_lookup_environment'] ?? null, 'R9-A5-01 (cpt): must pass paymos_lookup_environment query var.');
+            } else {
+                assertSameValue(true, array_key_exists('meta_query', $lastCall), 'R9-A5-01 (hpos): must keep meta_query on HPOS.');
+            }
+
+            // Replay proves dedup was committed
+            $replay = $adapter->handleCallback($foreignReq);
+            assertSameValue(200, $replay->get_status(), 'R9-A5-01 (' . $backend . '): replay returns 200.');
+            assertSameValue(array('ok' => true, 'duplicate' => true), $replay->get_data(), 'R9-A5-01 (' . $backend . '): foreign event dedup committed.');
+            assertSameValue(array(), $api->requests, 'R9-A5-01 (' . $backend . '): replay makes 0 API calls.');
+
+            // 2. Same invoice_id as local sandbox order, but live environment -> ignored with 0 API calls
+            $liveEvent = array(
+                'event_id' => 'evt_r9a501_crossenv_' . $backend,
+                'event_type' => 'withdrawal.completed',
+                'version' => 1,
+                'occurred_at' => time(),
+                'data' => refund_external_wire(array(
+                    'withdrawal_id' => 'wd_r9a501_live_' . $backend,
+                    'invoice_id' => 'inv_123',
+                    'project_id' => 'prj_live_123',
+                    'external_order_id' => 'other-live-' . $backend,
+                    'is_test' => false,
+                )),
+            );
+            $liveRes = $adapter->handleCallback(new RefundCallbackRequestFixture($liveEvent, 'whsec_live'));
+            assertSameValue(200, $liveRes->get_status(), 'R9-A5-01 (' . $backend . '): cross-env non-local order returns 200.');
+            assertSameValue(array('ok' => true, 'ignored' => true), $liveRes->get_data(), 'R9-A5-01 (' . $backend . '): cross-env non-local order is ignored.');
+            assertSameValue(array(), $api->requests, 'R9-A5-01 (' . $backend . '): cross-env non-local order makes 0 API calls.');
+
+            // 3. Genuine local dashboard refund (inv_123 + sandbox) MUST still be found and observed on both HPOS and CPT
+            $localWire = refund_external_wire(array(
+                'withdrawal_id' => 'wd_r9a501_local_' . $backend,
+                'external_order_id' => 'dashboard-key-' . $backend,
+            ));
+            $api->refunds['dashboard-key-' . $backend] = $localWire;
+            $localEvent = array(
+                'event_id' => 'evt_r9a501_local_' . $backend,
+                'event_type' => 'withdrawal.completed',
+                'version' => 1,
+                'occurred_at' => time(),
+                'data' => $localWire,
+            );
+            $localRes = $adapter->handleCallback(new RefundCallbackRequestFixture($localEvent, 'whsec_test'));
+            assertSameValue(200, $localRes->get_status(), 'R9-A5-01 (' . $backend . '): local external refund returns 200.');
+            assertSameValue(array('ok' => true), $localRes->get_data(), 'R9-A5-01 (' . $backend . '): local external refund is NOT ignored.');
+            assertSameValue(1, count($GLOBALS['refund_comments']), 'R9-A5-01 (' . $backend . '): local external overpayment writes 1 cash note.');
+            assertSameValue(
+                $filtersBefore,
+                count($GLOBALS['paymos_filters']['woocommerce_order_data_store_cpt_get_orders_query'] ?? array()),
+                'R9-A5-01 (' . $backend . '): no CPT filter leak after local observation.'
+            );
+        } finally {
+            unset($GLOBALS['paymos_cursor_backend']);
+        }
+    }
+}
+
 $refundCount = 0;
 foreach (get_defined_functions()['user'] as $function) {
     if (strpos($function, 'refund_test_') !== 0) { continue; }

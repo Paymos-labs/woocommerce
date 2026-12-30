@@ -459,7 +459,7 @@ final class RefundAdapter implements NativeRefundProjectorInterface
 
     public function handleCallback($request)
     {
-        if (!function_exists('wc_get_order')) {
+        if (!function_exists('wc_get_order') || !function_exists('wc_get_orders')) {
             return new \WP_REST_Response(array('error' => 'service_unavailable'), 503);
         }
         $events = new EventStore();
@@ -482,6 +482,14 @@ final class RefundAdapter implements NativeRefundProjectorInterface
             }
             $intent = $this->store->findByExternalId($data['external_order_id']);
             if ($intent === null) {
+                if (!isset($data['is_test']) || !is_bool($data['is_test'])
+                    || $data['is_test'] !== ($verified->environment() === 'sandbox')) {
+                    throw new \RuntimeException('refund_callback_scope_missing');
+                }
+                if (!$this->hasLocalOrderForInvoice($data['invoice_id'], $verified->environment())) {
+                    $events->commit();
+                    return new \WP_REST_Response(array('ok' => true, 'ignored' => true), 200);
+                }
                 $this->observeExternal($data, $verified->environment());
                 $events->commit();
                 return new \WP_REST_Response(array('ok' => true), 200);
@@ -530,6 +538,79 @@ final class RefundAdapter implements NativeRefundProjectorInterface
         }
         update_option('paymos_woocommerce_refund_cursor', $page->nextCursor(), false);
         $adapter->discoverExternal();
+    }
+
+    private function hasLocalOrderForInvoice(string $invoiceId, string $environment): bool
+    {
+        $hposEnabled = class_exists('\Automattic\WooCommerce\Utilities\OrderUtil')
+            && method_exists('\Automattic\WooCommerce\Utilities\OrderUtil', 'custom_orders_table_usage_is_enabled')
+            && \Automattic\WooCommerce\Utilities\OrderUtil::custom_orders_table_usage_is_enabled();
+
+        if ($hposEnabled) {
+            $orders = wc_get_orders(array(
+                'limit' => 1,
+                'return' => 'ids',
+                // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_query -- Bounded LIMIT 1 local ownership check prevents outbound reverse API calls for foreign refunds on shared projects.
+                'meta_query' => array(
+                    'relation' => 'AND',
+                    array(
+                        'key' => '_paymos_invoice_id',
+                        'value' => $invoiceId,
+                        'compare' => '=',
+                    ),
+                    array(
+                        'key' => '_paymos_environment',
+                        'value' => $environment,
+                        'compare' => '=',
+                    ),
+                ),
+            ));
+            return is_array($orders) && count($orders) > 0;
+        }
+
+        // Legacy CPT (WC_Order_Data_Store_CPT) ignores top-level 'meta_query' in wc_get_orders()
+        // and emits wc_doing_it_wrong in Woo 9.2+; map custom query vars via the CPT query filter.
+        $cptFilter = static function ($query, $queryVars) use ($invoiceId, $environment) {
+            if (!is_array($query)) {
+                $query = array();
+            }
+            if (is_array($queryVars)
+                && isset($queryVars['paymos_lookup_invoice_id'], $queryVars['paymos_lookup_environment'])
+                && (string) $queryVars['paymos_lookup_invoice_id'] === $invoiceId
+                && (string) $queryVars['paymos_lookup_environment'] === $environment) {
+                if (!isset($query['meta_query']) || !is_array($query['meta_query'])) {
+                    // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_query -- Bounded LIMIT 1 local ownership check on Legacy CPT prevents outbound reverse API calls for foreign refunds on shared projects.
+                    $query['meta_query'] = array();
+                }
+                if (!isset($query['meta_query']['relation'])) {
+                    $query['meta_query']['relation'] = 'AND';
+                }
+                $query['meta_query'][] = array(
+                    'key' => '_paymos_invoice_id',
+                    'value' => $invoiceId,
+                    'compare' => '=',
+                );
+                $query['meta_query'][] = array(
+                    'key' => '_paymos_environment',
+                    'value' => $environment,
+                    'compare' => '=',
+                );
+            }
+            return $query;
+        };
+
+        add_filter('woocommerce_order_data_store_cpt_get_orders_query', $cptFilter, 10, 2);
+        try {
+            $orders = wc_get_orders(array(
+                'limit' => 1,
+                'return' => 'ids',
+                'paymos_lookup_invoice_id' => $invoiceId,
+                'paymos_lookup_environment' => $environment,
+            ));
+            return is_array($orders) && count($orders) > 0;
+        } finally {
+            remove_filter('woocommerce_order_data_store_cpt_get_orders_query', $cptFilter, 10);
+        }
     }
 
     public function observeExternal(array $signal, string $environment): void

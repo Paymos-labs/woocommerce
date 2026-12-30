@@ -19,6 +19,7 @@ class FakeOrder
     public $completionCalls = 0;
     public $saveCalls = 0;
     public $method = 'paymos';
+    public $initialStatus = 'pending';
     public function get_payment_method() { return $this->method; }
     private $id;
 
@@ -55,7 +56,7 @@ class FakeOrder
     public function get_customer_id() { return 7; }
     public function get_id() { return $this->id; }
     public function set_total($total) { $this->total = $total; }
-    public function get_status() { return $this->paid ? 'processing' : ($this->statusUpdates ? $this->statusUpdates[count($this->statusUpdates)-1][0] : 'pending'); }
+    public function get_status() { return $this->paid ? 'processing' : ($this->statusUpdates ? $this->statusUpdates[count($this->statusUpdates)-1][0] : $this->initialStatus); }
 
     public function is_paid()
     {
@@ -452,4 +453,181 @@ function test_order_mapper_blocks_cross_environment_settlement_and_is_idempotent
     assertSameValue(false, $liveOrder->paid, 'Live order must not auto-complete while active mode is sandbox.');
     assertSameValue('on-hold', $liveOrder->get_status(), 'Live order must be held on-hold while mode is sandbox.');
     assertSameValue(1, count($liveOrder->notes), 'Live-in-sandbox must add one review note.');
+}
+
+function test_d807_order_mapper_deduplicates_amount_mismatch_note_and_on_hold_transition()
+{
+    paymos_reset_test_state();
+    $order = new FakeOrder('120.00', 'USD', 610);
+    $order->update_meta_data('_paymos_environment', 'sandbox');
+    $order->update_meta_data('_paymos_invoice_amount', '100.00');
+    $order->update_meta_data('_paymos_invoice_currency', 'USD');
+
+    $event = array(
+        'event_id' => 'evt_d807_1',
+        'event_type' => 'invoice.paid',
+        'occurred_at' => 1777975200,
+        'data' => array(
+            'invoice_id' => 'inv_d807',
+            'status' => 'paid',
+            'is_test' => true,
+            'order' => array('amount' => '100.00', 'currency' => 'USD'),
+        ),
+    );
+    $mapper = new OrderMapper();
+    $mapper->apply($order, $event);
+    assertSameValue(false, $order->paid, 'Mismatched order must not complete.');
+    assertSameValue('on-hold', $order->get_status(), 'First mismatch moves order to on-hold.');
+    assertSameValue(1, count($order->statusUpdates), 'Exactly one transition to on-hold.');
+    assertSameValue(1, count($order->notes), 'Exactly one mismatch note written.');
+    assertSameValue('inv_d807:120.00:USD', $order->get_meta('_paymos_amount_mismatch_noted'), 'Dedup marker stores invoiceId:total:currency.');
+
+    // Repeat delivery with same mismatched total -> zero extra transitions, zero duplicate notes.
+    $event['event_id'] = 'evt_d807_2';
+    $mapper->apply($order, $event);
+    assertSameValue(1, count($order->statusUpdates), 'D8-07: Already on-hold order must not repeat transition.');
+    assertSameValue(1, count($order->notes), 'D8-07: Repeated mismatch must not spam duplicate notes.');
+
+    // If order total changes to a new mismatched total, record one fresh note without extra on-hold transition.
+    $order->set_total('135.00');
+    $event['event_id'] = 'evt_d807_3';
+    $mapper->apply($order, $event);
+    assertSameValue(1, count($order->statusUpdates), 'D8-07: Still on-hold, no redundant transition.');
+    assertSameValue(2, count($order->notes), 'D8-07: Changed total records updated mismatch note.');
+    assertSameValue('inv_d807:135.00:USD', $order->get_meta('_paymos_amount_mismatch_noted'), 'D8-07: Marker updates to new total.');
+
+    // Fixing order total back to match invoice allows completion cleanly.
+    $order->set_total('100.00');
+    $event['event_id'] = 'evt_d807_4';
+    $mapper->apply($order, $event);
+    assertSameValue(true, $order->paid, 'Order completes once merchant restores total.');
+    assertSameValue('no', $order->get_meta('_paymos_amount_mismatch'), 'Amount mismatch flag clears on completion.');
+}
+
+function test_r9_a5_04_order_mapper_guards_trashed_orders_and_preserves_cancelled_failed_recovery()
+{
+    $mapper = new OrderMapper();
+
+    // 1. Non-payment events on a trashed order must skip without status transition, notes, or save.
+    foreach (array(
+        array('invoice.confirming', 'confirming'),
+        array('invoice.awaiting_payment', 'awaiting_payment'),
+        array('invoice.underpaid_waiting', 'underpaid_waiting'),
+        array('invoice.underpaid', 'underpaid'),
+        array('invoice.expired', 'expired'),
+        array('invoice.cancelled', 'cancelled'),
+    ) as $idx => $case) {
+        paymos_reset_test_state();
+        $trashed = new FakeOrder('100.00', 'USD', 620 + $idx);
+        $trashed->initialStatus = 'trash';
+        $trashed->update_meta_data('_paymos_environment', 'sandbox');
+        $trashed->update_meta_data('_paymos_invoice_amount', '100.00');
+        $trashed->update_meta_data('_paymos_invoice_currency', 'USD');
+
+        $mapper->apply($trashed, array(
+            'event_id' => 'evt_r9a504_np_' . $idx,
+            'event_type' => $case[0],
+            'data' => array('invoice_id' => 'inv_trash_np_' . $idx, 'status' => $case[1], 'is_test' => true),
+        ));
+
+        assertSameValue('trash', $trashed->get_status(), 'R9-A5-04: ' . $case[0] . ' must leave trashed order in trash.');
+        assertSameValue(false, $trashed->paid, 'R9-A5-04: ' . $case[0] . ' must not mark trashed order paid.');
+        assertSameValue(array(), $trashed->statusUpdates, 'R9-A5-04: ' . $case[0] . ' must not call update_status on trashed order.');
+        assertSameValue(array(), $trashed->notes, 'R9-A5-04: ' . $case[0] . ' must not write notes on trashed order.');
+        assertSameValue(0, $trashed->saveCalls, 'R9-A5-04: ' . $case[0] . ' must not save trashed order.');
+    }
+
+    // 2. ACTION_PAYMENT_COMPLETE on a trashed order must NOT call payment_complete(), must leave status 'trash',
+    //    and must write exactly one idempotent manual-review note keyed by _paymos_trash_paid_noted.
+    paymos_reset_test_state();
+    $trashedPaid = new FakeOrder('100.00', 'USD', 630);
+    $trashedPaid->initialStatus = 'trash';
+    $trashedPaid->update_meta_data('_paymos_environment', 'sandbox');
+    $trashedPaid->update_meta_data('_paymos_invoice_amount', '100.00');
+    $trashedPaid->update_meta_data('_paymos_invoice_currency', 'USD');
+
+    $paidEvent = array(
+        'event_id' => 'evt_r9a504_paid_1',
+        'event_type' => 'invoice.paid',
+        'data' => array(
+            'invoice_id' => 'inv_trash_paid_630',
+            'status' => 'paid',
+            'is_test' => true,
+            'order' => array('amount' => '100.00', 'currency' => 'USD'),
+        ),
+    );
+    $mapper->apply($trashedPaid, $paidEvent);
+
+    assertSameValue('trash', $trashedPaid->get_status(), 'R9-A5-04: invoice.paid must keep trashed order in trash.');
+    assertSameValue(false, $trashedPaid->paid, 'R9-A5-04: invoice.paid must NOT mark trashed order paid.');
+    assertSameValue(0, $trashedPaid->completionCalls, 'R9-A5-04: invoice.paid must NOT call payment_complete() on trashed order.');
+    assertSameValue(array(), $trashedPaid->statusUpdates, 'R9-A5-04: invoice.paid must NOT transition trashed order out of trash.');
+    assertSameValue(1, count($trashedPaid->notes), 'R9-A5-04: invoice.paid must write one manual-review note on trashed order.');
+    assertSameValue('inv_trash_paid_630', $trashedPaid->get_meta('_paymos_trash_paid_noted'), 'R9-A5-04: marker must store invoice id.');
+    assertSameValue(1, $trashedPaid->saveCalls, 'R9-A5-04: first paid event on trashed order saves marker once.');
+
+    // Repeat delivery (e.g. invoice.paid_over or redelivery for same invoice) must be idempotent.
+    $paidOverEvent = $paidEvent;
+    $paidOverEvent['event_id'] = 'evt_r9a504_paid_2';
+    $paidOverEvent['event_type'] = 'invoice.paid_over';
+    $paidOverEvent['data']['status'] = 'paid_over';
+    $mapper->apply($trashedPaid, $paidOverEvent);
+
+    assertSameValue('trash', $trashedPaid->get_status(), 'R9-A5-04: repeat paid must keep order in trash.');
+    assertSameValue(0, $trashedPaid->completionCalls, 'R9-A5-04: repeat paid must never call payment_complete().');
+    assertSameValue(1, count($trashedPaid->notes), 'R9-A5-04: repeat paid must NOT duplicate manual-review note.');
+    assertSameValue(1, $trashedPaid->saveCalls, 'R9-A5-04: repeat paid must NOT save again.');
+
+    // 3. Cross-environment paid event on a trashed order (envMismatch branch) must NOT pull order out of trash to on-hold.
+    paymos_reset_test_state();
+    paymos_set_option(\PaymosWooCommerce\Config::OPTION_KEY, array('mode' => 'live'));
+    \PaymosWooCommerce\Config::reset_cache();
+
+    $trashedCrossEnv = new FakeOrder('100.00', 'USD', 631);
+    $trashedCrossEnv->initialStatus = 'trash';
+    $trashedCrossEnv->update_meta_data('_paymos_environment', 'sandbox');
+    $trashedCrossEnv->update_meta_data('_paymos_invoice_amount', '100.00');
+    $trashedCrossEnv->update_meta_data('_paymos_invoice_currency', 'USD');
+
+    $mapper->apply($trashedCrossEnv, array(
+        'event_id' => 'evt_r9a504_env_mismatch_trash',
+        'event_type' => 'invoice.paid',
+        'data' => array(
+            'invoice_id' => 'inv_trash_cross_631',
+            'status' => 'paid',
+            'is_test' => true,
+            'order' => array('amount' => '100.00', 'currency' => 'USD'),
+        ),
+    ));
+
+    assertSameValue('trash', $trashedCrossEnv->get_status(), 'R9-A5-04: envMismatch branch must NOT pull trashed order out of trash.');
+    assertSameValue(false, $trashedCrossEnv->paid, 'R9-A5-04: envMismatch on trashed order must never mark paid.');
+    assertSameValue(0, $trashedCrossEnv->completionCalls, 'R9-A5-04: envMismatch on trashed order must never call payment_complete().');
+    assertSameValue(array(), $trashedCrossEnv->statusUpdates, 'R9-A5-04: envMismatch on trashed order must perform zero status transitions.');
+    assertSameValue(array(), $trashedCrossEnv->notes, 'R9-A5-04: envMismatch on trashed order must not write notes.');
+    assertSameValue(0, $trashedCrossEnv->saveCalls, 'R9-A5-04: envMismatch on trashed order must not save.');
+
+    // 4. Hold-Stock recovery: 'cancelled' and 'failed' orders MUST NOT be blocked from completing on invoice.paid.
+    foreach (array('cancelled', 'failed') as $idx => $recoverableStatus) {
+        paymos_reset_test_state();
+        $recoverable = new FakeOrder('100.00', 'USD', 632 + $idx);
+        $recoverable->initialStatus = $recoverableStatus;
+        $recoverable->update_meta_data('_paymos_environment', 'sandbox');
+        $recoverable->update_meta_data('_paymos_invoice_amount', '100.00');
+        $recoverable->update_meta_data('_paymos_invoice_currency', 'USD');
+
+        $mapper->apply($recoverable, array(
+            'event_id' => 'evt_r9a504_recover_' . $recoverableStatus,
+            'event_type' => 'invoice.paid',
+            'data' => array(
+                'invoice_id' => 'inv_recover_' . $recoverableStatus,
+                'status' => 'paid',
+                'is_test' => true,
+                'order' => array('amount' => '100.00', 'currency' => 'USD'),
+            ),
+        ));
+
+        assertSameValue(true, $recoverable->paid, 'R9-A5-04: Hold-Stock recovery must still complete ' . $recoverableStatus . ' order.');
+        assertSameValue(1, $recoverable->completionCalls, 'R9-A5-04: payment_complete() must run for ' . $recoverableStatus . ' order.');
+    }
 }

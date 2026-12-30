@@ -173,11 +173,95 @@ function test_reconciler_queries_waiting_orders_apart_from_closed_ones()
     assertSameValue(array('failed', 'cancelled'), $calls[1]['status'], 'failed and cancelled orders must get their own window.');
 }
 
+if (!class_exists('Automattic\\WooCommerce\\Utilities\\OrderUtil')) {
+    class PaymosTestOrderUtilStub
+    {
+        public static function custom_orders_table_usage_is_enabled(): bool
+        {
+            return ($GLOBALS['paymos_cursor_backend'] ?? 'hpos') === 'hpos';
+        }
+    }
+    class_alias('PaymosTestOrderUtilStub', 'Automattic\\WooCommerce\\Utilities\\OrderUtil');
+}
+
 if (!function_exists('wc_get_orders')) {
     function wc_get_orders(array $args)
     {
         $GLOBALS['paymos_wc_get_orders_calls'][] = $args;
-        if (!isset($GLOBALS['paymos_cursor_orders'])) { return array(); }
+        if (!isset($GLOBALS['paymos_cursor_orders'])) {
+            if (!isset($GLOBALS['paymos_test_wc_orders']) || !is_array($GLOBALS['paymos_test_wc_orders'])) {
+                return array();
+            }
+            $backend = $GLOBALS['paymos_cursor_backend'] ?? 'hpos';
+            if ($backend === 'cpt') {
+                // Mirror real WooCommerce WC_Order_Data_Store_CPT: top-level 'meta_query' in
+                // wc_get_orders($args) is silently ignored; only clauses attached via
+                // woocommerce_order_data_store_cpt_get_orders_query filter the query.
+                $mapped = apply_filters('woocommerce_order_data_store_cpt_get_orders_query', array(), $args);
+                $metaQuery = isset($mapped['meta_query']) && is_array($mapped['meta_query']) ? $mapped['meta_query'] : null;
+                if ($metaQuery === null) {
+                    if (!array_key_exists('meta_query', $args)) {
+                        return array();
+                    }
+                    // Simulate WC_Order_Data_Store_CPT dropping raw top-level 'meta_query'
+                    // and returning unfiltered orders up to limit.
+                    $matched = array_values(array_filter($GLOBALS['paymos_test_wc_orders'], static function ($order) {
+                        return is_object($order) && method_exists($order, 'get_meta');
+                    }));
+                    if (isset($args['limit']) && (int) $args['limit'] > 0) {
+                        $matched = array_slice($matched, 0, (int) $args['limit']);
+                    }
+                    if (($args['return'] ?? 'objects') === 'ids') {
+                        return array_map(static function ($order) { return $order->get_id(); }, $matched);
+                    }
+                    return $matched;
+                }
+            } else {
+                if (!isset($args['meta_query']) || !is_array($args['meta_query'])) {
+                    return array();
+                }
+                $metaQuery = $args['meta_query'];
+            }
+            $relation = strtoupper(isset($metaQuery['relation']) && is_string($metaQuery['relation']) ? $metaQuery['relation'] : 'AND');
+            $clauses = array();
+            foreach ($metaQuery as $clause) {
+                if (is_array($clause) && isset($clause['key'])) {
+                    $clauses[] = $clause;
+                }
+            }
+            $matched = array();
+            foreach ($GLOBALS['paymos_test_wc_orders'] as $order) {
+                if (!is_object($order) || !method_exists($order, 'get_meta')) {
+                    continue;
+                }
+                $ok = $relation === 'OR' ? (count($clauses) === 0) : true;
+                foreach ($clauses as $clause) {
+                    $actual = (string) $order->get_meta((string) $clause['key'], true);
+                    $expected = isset($clause['value']) ? (string) $clause['value'] : '';
+                    $compare = isset($clause['compare']) ? (string) $clause['compare'] : '=';
+                    $hit = $compare === '!=' ? ($actual !== $expected) : ($actual === $expected);
+                    if ($relation === 'OR') {
+                        if ($hit) {
+                            $ok = true;
+                            break;
+                        }
+                    } elseif (!$hit) {
+                        $ok = false;
+                        break;
+                    }
+                }
+                if ($ok) {
+                    $matched[] = $order;
+                }
+            }
+            if (isset($args['limit']) && (int) $args['limit'] > 0) {
+                $matched = array_slice($matched, 0, (int) $args['limit']);
+            }
+            if (($args['return'] ?? 'objects') === 'ids') {
+                return array_map(static function ($order) { return $order->get_id(); }, $matched);
+            }
+            return $matched;
+        }
         $cursor = isset($args['paymos_after_id']) ? (int) $args['paymos_after_id'] : 0;
         if (($GLOBALS['paymos_cursor_backend'] ?? 'hpos') === 'hpos') {
             $clauses = apply_filters('woocommerce_orders_table_query_clauses', array('where' => '1=1'), null, $args);
@@ -322,4 +406,34 @@ function test_reconciler_rejects_missing_or_non_boolean_is_test()
         assertSameValue(0, $count, 'Reconciler must reject non-boolean/missing is_test (' . $label . ').');
         assertSameValue(false, $order->paid, 'Invalid is_test (' . $label . ') must never complete order.');
     }
+}
+
+function test_d807_reconciler_does_not_spam_notes_on_repeated_amount_mismatch_ticks()
+{
+    paymos_reset_test_state();
+    $order = paymos_reconcile_order('100.00', 'USD');
+    // Merchant edited order total after invoice creation, causing an amount mismatch.
+    $order->set_total('125.00');
+
+    $paidPayload = array(
+        'invoice_id' => 'inv_123',
+        'is_test' => true,
+        'project_id' => 'prj_123',
+        'status' => 'paid',
+        'order' => array('external_id' => 'wc_100', 'amount' => '100.00', 'currency' => 'USD'),
+    );
+
+    for ($tick = 0; $tick < 3; $tick++) {
+        $client = paymos_reconcile_client(array($paidPayload));
+        $count = Reconciler::reconcile_orders(array($order), static function () use ($client) {
+            return $client;
+        }, 1709000000 + ($tick * 600));
+        assertSameValue(0, $count, 'Mismatched order must not settle on tick ' . $tick);
+    }
+
+    assertSameValue(false, $order->paid, 'Mismatched order must remain unpaid.');
+    assertSameValue('on-hold', $order->get_status(), 'Mismatched order must be held on-hold.');
+    assertSameValue(1, count($order->statusUpdates), 'D8-07: Reconciler ticks must transition to on-hold only once.');
+    assertSameValue(1, count($order->notes), 'D8-07: Repeated reconciler ticks must not spam mismatch notes.');
+    assertSameValue('inv_123:125.00:USD', $order->get_meta('_paymos_amount_mismatch_noted'), 'D8-07: Marker records invoiceId:total:currency.');
 }
